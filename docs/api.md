@@ -1,8 +1,8 @@
-# HDS API contract
+# HGDS API contract
 
 JSON uses snake_case. Times are RFC 3339 UTC strings. Sizes are bytes (integers below 2^53).
 Except `POST /api/login` and `GET /api/health`, every `/api/*` route needs the session cookie
-(`hds_session`, HttpOnly, SameSite=Strict), else `401 unauthorized`. A route with a method that
+(`hgds_session`, HttpOnly, SameSite=Strict), else `401 unauthorized`. A route with a method that
 it does not have, and an unknown `/api/*` path, give `404 not_found`. Every `/api/*` answer has
 `Cache-Control: no-store`.
 

@@ -6,7 +6,7 @@ import { startHub } from './hub.mjs';
 import { makeServer, PASSWORD, setUp } from './server.mjs';
 
 const out = process.argv[2] ?? 'shots-real';
-const PORT = Number(process.env.HDS_REAL_PORT ?? 18_700) + 12;
+const PORT = Number(process.env.HGDS_REAL_PORT ?? 18_700) + 12;
 const VIEWS = [[1440, 'light'], [1440, 'dark'], [768, 'light'], [360, 'light'], [360, 'dark']];
 const RUNNING = 'northwind/Aurora-30B-Instruct';
 const FAILED = 'meridian-ai/Solstice-70B-Instruct-with-a-long-name';

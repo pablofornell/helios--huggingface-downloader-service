@@ -149,11 +149,11 @@ test('a download is fixed to the commit that the page shows', async ({ page }) =
 
 test('when no file is clearly the model, nothing is selected and the page says so', async ({ page }) => {
   await open(page, ORION, 'helpers-only');
-  await expect(page.getByText('HDS cannot tell which files you need')).toBeVisible();
+  await expect(page.getByText('HGDS cannot tell which files you need')).toBeVisible();
   await expect(page.getByTestId('presets').getByRole('radio', { checked: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Download', exact: true })).toBeDisabled();
   await page.getByLabel('Select Orion-8B-LoRA.gguf').check();
-  await expect(page.getByText('HDS cannot tell which files you need')).toBeHidden();
+  await expect(page.getByText('HGDS cannot tell which files you need')).toBeHidden();
   await expect(page.getByRole('button', { name: 'Download', exact: true })).toBeEnabled();
 });
 

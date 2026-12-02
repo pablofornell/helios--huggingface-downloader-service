@@ -1,5 +1,5 @@
 <script lang="ts">
-  // The HDS mark: a sun whose lowest ray is a download arrow.
+  // The HGDS mark: a sun whose lowest ray is a download arrow.
   let { size = 28 }: { size?: number } = $props();
   const rays = [45, 90, 135, 225, 270, 315, 0];
 </script>

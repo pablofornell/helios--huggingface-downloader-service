@@ -3,9 +3,9 @@ import { expect, expectInLibrary, expectSaved, hero, login, otherBrowser, progre
 const MODEL = 'acme/slow';
 const BIG = 4_000_000;
 
-test('server stopped and started: offline, sign in again, the download continues', async ({ page, hds }) => {
-  const { server, hub } = hds;
-  const call = await hds.ready();
+test('server stopped and started: offline, sign in again, the download continues', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
+  const call = await hgds.ready();
   const model = hub.add(MODEL, { 'model.safetensors': BIG, 'config.json': '{}' });
   hub.speed = 400_000;
   await call('POST', '/jobs', { model_id: MODEL });
@@ -16,7 +16,7 @@ test('server stopped and started: offline, sign in again, the download continues
   await expect(page.getByText('No connection to the server')).toBeVisible();
   await expect(hero(page)).toBeVisible();
   await page.getByRole('button', { name: `Pause ${MODEL}` }).click();
-  await expect(page.getByText('The HDS server does not answer', { exact: true })).toBeVisible();
+  await expect(page.getByText('The HGDS server does not answer', { exact: true })).toBeVisible();
   await page.reload().catch(() => undefined); // The page itself cannot load now.
 
   await server.start();
@@ -30,9 +30,9 @@ test('server stopped and started: offline, sign in again, the download continues
   expect(Number(/bytes=(\d+)-/.exec(last.range ?? '')?.[1])).toBeGreaterThan(BIG / 10);
 });
 
-test('an open page finds the restarted server by itself', async ({ page, hds }) => {
-  const { server, hub } = hds;
-  const call = await hds.ready();
+test('an open page finds the restarted server by itself', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
+  const call = await hgds.ready();
   hub.add(MODEL, { 'model.safetensors': BIG });
   hub.speed = 200_000;
   await call('POST', '/jobs', { model_id: MODEL });
@@ -48,21 +48,21 @@ test('an open page finds the restarted server by itself', async ({ page, hds }) 
   await expect(page.getByText('No connection to the server')).toBeHidden();
 });
 
-test('a page that opens while the server starts waits for it', async ({ page, hds }) => {
-  const { server } = hds;
-  await hds.ready();
+test('a page that opens while the server starts waits for it', async ({ page, hgds }) => {
+  const { server } = hgds;
+  await hgds.ready();
   await signIn(page, server);
   // Only the API is away, as behind a proxy.
   await page.route('**/api/**', (route) => route.abort());
   await page.reload();
-  await expect(page.getByRole('heading', { name: 'The HDS server does not answer' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'The HGDS server does not answer' })).toBeVisible();
   await page.unroute('**/api/**');
   await expect(page.getByTestId('storage-pill')).toContainText('free', { timeout: 20_000 });
 });
 
-test('two browsers show the same progress and the same actions', async ({ page, hds, browser }) => {
-  const { server, hub } = hds;
-  await hds.ready();
+test('two browsers show the same progress and the same actions', async ({ page, hgds, browser }) => {
+  const { server, hub } = hgds;
+  await hgds.ready();
   hub.add(MODEL, { 'model.safetensors': BIG });
   hub.speed = 300_000;
   const other = await otherBrowser(browser, server, '#/downloads');
@@ -90,9 +90,9 @@ test('two browsers show the same progress and the same actions', async ({ page, 
   await other.context().close();
 });
 
-test('the download goes on when the browser is closed', async ({ page, hds, browser }) => {
-  const { server, hub } = hds;
-  await hds.ready();
+test('the download goes on when the browser is closed', async ({ page, hgds, browser }) => {
+  const { server, hub } = hgds;
+  await hgds.ready();
   const model = hub.add(MODEL, { 'model.safetensors': 2_000_000 });
   hub.speed = 700_000;
   const other = await otherBrowser(browser, server, `#/model/${MODEL}`);
@@ -105,9 +105,9 @@ test('the download goes on when the browser is closed', async ({ page, hds, brow
   await expect(page.getByTestId('library')).toContainText(MODEL);
 });
 
-test('a missing marker file makes the download wait, and it continues when it is back', async ({ page, hds }) => {
-  const { server, hub } = hds;
-  const call = await hds.ready();
+test('a missing marker file makes the download wait, and it continues when it is back', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
+  const call = await hgds.ready();
   const model = hub.add(MODEL, { 'model.safetensors': 6_000_000 });
   hub.speed = 400_000;
   await call('POST', '/jobs', { model_id: MODEL });
@@ -129,10 +129,10 @@ test('a missing marker file makes the download wait, and it continues when it is
   await expectSaved(server, model);
 });
 
-test('a frozen server is seen as offline after 40 seconds, and the page comes back with it', async ({ page, hds }) => {
+test('a frozen server is seen as offline after 40 seconds, and the page comes back with it', async ({ page, hgds }) => {
   test.setTimeout(150_000);
-  const { server, hub } = hds;
-  const call = await hds.ready();
+  const { server, hub } = hgds;
+  const call = await hgds.ready();
   hub.add(MODEL, { 'model.safetensors': BIG });
   await signIn(page, server, '#/downloads');
   await expect(page.getByRole('heading', { name: 'Nothing is downloading' })).toBeVisible();

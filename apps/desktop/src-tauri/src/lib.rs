@@ -1,4 +1,4 @@
-//! HDS desktop shell (Tauri 2): a thin window around a web app served on the LAN.
+//! HGDS desktop shell (Tauri 2): a thin window around a web app served on the LAN.
 //!
 //! The window first shows the bundled setup page (local origin), asks for the server
 //! address, saves it and navigates there. Only the local pages can call app commands.
@@ -85,7 +85,7 @@ fn app_local_base() -> Url {
     Url::parse(base).expect("static url")
 }
 
-/// Checks that `server` is an HDS server, on a blocking thread.
+/// Checks that `server` is an HGDS server, on a blocking thread.
 async fn probe(server: Url) -> Result<(), Failure> {
     tauri::async_runtime::spawn_blocking(move || reach::check(&server))
         .await
@@ -97,7 +97,7 @@ fn main_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
         .ok_or_else(|| "The window is gone.".to_string())
 }
 
-/// Called by the setup page. Validates the address, checks that an HDS server answers
+/// Called by the setup page. Validates the address, checks that an HGDS server answers
 /// there, saves it and moves the window there. The errors are shown to the user as they are.
 #[tauri::command]
 async fn connect_server(
@@ -116,7 +116,7 @@ async fn connect_server(
     }
     if let Err(failure) = reachable {
         state.connect.finish(attempt);
-        eprintln!("hds-desktop: {origin} rejected: {failure:?}");
+        eprintln!("hgds-desktop: {origin} rejected: {failure:?}");
         return Err(failure.message(&origin));
     }
     config::save(&state.config_dir, &config::Config::with_server(&server)).map_err(|e| {
@@ -142,14 +142,14 @@ fn give_up(app: &AppHandle, id: u64, params: &[(&str, &str)]) {
 }
 
 fn back_to_setup(app: &AppHandle, state: &AppState, params: &[(&str, &str)]) {
-    eprintln!("hds-desktop: returning to the setup page ({params:?})");
+    eprintln!("hgds-desktop: returning to the setup page ({params:?})");
     match main_window(app) {
         Ok(window) => {
             if let Err(e) = window.navigate(state.setup_url(params)) {
-                eprintln!("hds-desktop: could not return to setup: {e}");
+                eprintln!("hgds-desktop: could not return to setup: {e}");
             }
         }
-        Err(e) => eprintln!("hds-desktop: {e}"),
+        Err(e) => eprintln!("hgds-desktop: {e}"),
     }
 }
 
@@ -167,7 +167,7 @@ fn spawn_connect_timeout(app: AppHandle, id: u64) {
             .server()
             .map(|s| origin_string(&s))
             .unwrap_or_default();
-        eprintln!("hds-desktop: {server} did not load in time");
+        eprintln!("hgds-desktop: {server} did not load in time");
         give_up(&app, id, &[("error", "timeout"), ("server", &server)]);
     });
 }
@@ -187,13 +187,13 @@ async fn open_saved_server(app: AppHandle, state: Arc<AppState>, server: Url) {
         Ok(()) => match main_window(&app) {
             Ok(window) => {
                 if let Err(e) = window.navigate(server) {
-                    eprintln!("hds-desktop: navigation failed: {e}");
+                    eprintln!("hgds-desktop: navigation failed: {e}");
                 }
             }
-            Err(e) => eprintln!("hds-desktop: {e}"),
+            Err(e) => eprintln!("hgds-desktop: {e}"),
         },
         Err(failure) => {
-            eprintln!("hds-desktop: {origin} rejected: {failure:?}");
+            eprintln!("hgds-desktop: {origin} rejected: {failure:?}");
             let mut params = vec![("error", failure.code())];
             if let Failure::Redirect(to) = &failure {
                 params.push(("to", to));
@@ -226,7 +226,7 @@ fn on_menu_event(app: &AppHandle, id: &str) {
         _ => Ok(()),
     };
     if let Err(e) = result {
-        eprintln!("hds-desktop: menu action {id} failed: {e}");
+        eprintln!("hgds-desktop: menu action {id} failed: {e}");
     }
 }
 
@@ -241,7 +241,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let reload = MenuItem::with_id(app, MENU_RELOAD, "Reload", true, Some("CmdOrCtrl+R"))?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = PredefinedMenuItem::quit(app, None)?;
-    let submenu = Submenu::with_items(app, "HDS", true, &[&change, &reload, &separator, &quit])?;
+    let submenu = Submenu::with_items(app, "HGDS", true, &[&change, &reload, &separator, &quit])?;
     Menu::with_items(app, &[&submenu])
 }
 
@@ -273,7 +273,7 @@ pub fn run() {
             let load_state = state.clone();
             let window_state = state.clone();
             WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::External(initial))
-                .title("HDS")
+                .title("HGDS")
                 .inner_size(1200.0, 800.0)
                 .min_inner_size(480.0, 420.0)
                 .on_navigation(move |url| {
@@ -281,7 +281,7 @@ pub fn run() {
                         is_allowed(url, &nav_state.local_base, nav_state.server().as_ref());
                     if !allowed {
                         eprintln!(
-                            "hds-desktop: navigation to {} denied",
+                            "hgds-desktop: navigation to {} denied",
                             url.origin().ascii_serialization()
                         );
                         external::open_in_browser(url, &nav_state.browser_limit);
@@ -330,7 +330,7 @@ pub fn run() {
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("error while running HDS desktop");
+        .expect("error while running HGDS desktop");
 }
 
 #[cfg(test)]

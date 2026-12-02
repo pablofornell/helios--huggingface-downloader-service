@@ -54,7 +54,7 @@ pub fn open_in_browser(url: &Url, limit: &RateLimit) -> bool {
     let target = url.as_str().to_owned();
     std::thread::spawn(move || {
         if let Err(e) = tauri_plugin_opener::open_url(&target, None::<&str>) {
-            eprintln!("hds-desktop: could not open the browser: {e}");
+            eprintln!("hgds-desktop: could not open the browser: {e}");
         }
     });
     true

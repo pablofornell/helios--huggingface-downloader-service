@@ -10,7 +10,7 @@ test('shows speed, progress, files and time left', async ({ page }) => {
   await expect(hero.getByTestId('job-files').getByRole('listitem')).toHaveCount(6);
   await hero.getByRole('button', { name: 'Show all 27 files' }).click();
   await expect(hero.getByTestId('job-files').getByRole('listitem')).toHaveCount(27);
-  await expect(page).toHaveTitle(/^\d+% · Downloads · HDS$/);
+  await expect(page).toHaveTitle(/^\d+% · Downloads · HGDS$/);
 });
 
 test('numbers move with the event stream', async ({ page }) => {

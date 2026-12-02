@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/hds-server", "apps/desktop/src-tauri"]
-default-members = ["crates/hds-server"]
+members = ["crates/hgds-server", "apps/desktop/src-tauri"]
+default-members = ["crates/hgds-server"]
 
 [workspace.package]
 edition = "2024"

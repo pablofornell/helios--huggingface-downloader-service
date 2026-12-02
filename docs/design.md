@@ -1,8 +1,8 @@
-# HDS design
+# HGDS design
 
-HDS (Huggingface Downloader Service) is a calm tool for one administrator. The look follows the
+HGDS (Huggingface Downloader Service) is a calm tool for one administrator. The look follows the
 Hugging Face model pages: white and soft gray, thin borders, rounded cards, names in a mono font.
-The brand is our own: a sun, because HDS is part of the Helios module. We do not use the Hugging
+The brand is our own: a sun, because HGDS is part of the Helios module. We do not use the Hugging
 Face logo, emoji or mascot.
 
 ## The sun
@@ -99,7 +99,7 @@ The storage status is in the header at every width. The smallest supported width
   between, because the event is newer.
 - **Old model names**: the Hub redirects them. The page shows the new name, which the folder also uses.
 - **Toasts stay above the download bar**, so they never cover its button.
-- **Theme**: follows the system; the choice is stored as `hds.theme`. `public/theme.js` sets it before
+- **Theme**: follows the system; the choice is stored as `hgds.theme`. `public/theme.js` sets it before
   the first paint.
 - **CSP** `default-src 'self'`: no inline script or style, no `data:` fonts, no `{@html}`, no outside
   requests. `web/e2e/dist.spec.ts` tests the real build under this rule.
@@ -109,11 +109,11 @@ The storage status is in the header at every width. The smallest supported width
 
 - `VITE_MOCK=1 pnpm dev`, then for example `/?scenario=first-run#/`. Add `&freeze=1` to stop time.
   The scenario names are in `src/mock/index.ts`. The password is `sunrise`.
-- `pnpm test` starts its own servers (ports 5187 and 5188; change with `HDS_E2E_PORT`). Stop other dev
+- `pnpm test` starts its own servers (ports 5187 and 5188; change with `HGDS_E2E_PORT`). Stop other dev
   servers of this folder first, because Vite allows only one. `CHROMIUM_PATH` picks another browser.
 - `pnpm test:real` tests the real server binary with a fake Hugging Face (`e2e-real/hub.mjs`). Each test has
-  its own server, ports (from 18700, change with `HDS_REAL_PORT`) and temporary folders. Build first:
-  `pnpm build`, then `scripts/cargo-capped.sh build --release -p hds-server`. `HDS_SERVER_BIN` picks
+  its own server, ports (from 18700, change with `HGDS_REAL_PORT`) and temporary folders. Build first:
+  `pnpm build`, then `scripts/cargo-capped.sh build --release -p hgds-server`. `HGDS_SERVER_BIN` picks
   another binary; a debug build reads `web/dist` from the disk.
 - Playwright keeps every page visible. `e2e/visibility.ts` replaces `document.visibilityState` and sends the
   event of the browser. `e2e-real/tabs.spec.ts` uses it with eight tabs and real connections.

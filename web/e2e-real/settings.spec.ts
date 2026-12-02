@@ -1,7 +1,7 @@
 import { addSmall, expect, expectSaved, otherBrowser, signIn, test } from './fixtures';
 
-test('first run: test, initialize and use a folder', async ({ page, hds }) => {
-  const { server, hub } = hds;
+test('first run: test, initialize and use a folder', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
   const model = addSmall(hub);
   await signIn(page, server);
   await page.getByRole('link', { name: 'Set up the folder' }).click();
@@ -19,12 +19,12 @@ test('first run: test, initialize and use a folder', async ({ page, hds }) => {
   await path.fill(`${server.share}/nothing`);
   await test.click();
   await expect(result).toContainText('The folder does not exist');
-  await expect(result).toContainText('HDS never creates it');
+  await expect(result).toContainText('HGDS never creates it');
 
   // The server answers with the short form of the path.
   await path.fill(`${server.share}//./models/`);
   await test.click();
-  await expect(result).toContainText('HDS can write here');
+  await expect(result).toContainText('HGDS can write here');
   await expect(path).toHaveValue(server.models);
   await expect(result).toContainText('It is not a network file system');
   await expect(page.getByText('This folder is not on a network file system')).toBeVisible();
@@ -33,7 +33,7 @@ test('first run: test, initialize and use a folder', async ({ page, hds }) => {
   await expect(page.getByRole('alertdialog')).toContainText(server.models);
   await page.getByRole('button', { name: 'Initialize folder' }).click();
   await expect(result).toContainText('It is initialized');
-  expect(await server.exists('.hds-root')).toBe(true);
+  expect(await server.exists('.hgds-root')).toBe(true);
   await page.getByRole('button', { name: 'Use this folder' }).click();
   await expect(page.getByText('This folder is in use')).toBeVisible();
   await expect(page.getByTestId('storage-pill')).toContainText('free');
@@ -45,11 +45,11 @@ test('first run: test, initialize and use a folder', async ({ page, hds }) => {
   await expectSaved(server, model);
 });
 
-test('a folder that was never initialized cannot be used', async ({ page, hds }) => {
-  await hds.ready();
-  await hds.server.makeFolder('other');
-  await signIn(page, hds.server, '#/settings');
-  await page.getByLabel('Folder path').fill(`${hds.server.share}/other`);
+test('a folder that was never initialized cannot be used', async ({ page, hgds }) => {
+  await hgds.ready();
+  await hgds.server.makeFolder('other');
+  await signIn(page, hgds.server, '#/settings');
+  await page.getByLabel('Folder path').fill(`${hgds.server.share}/other`);
   await page.getByRole('button', { name: 'Test', exact: true }).click();
   await expect(page.getByTestId('test-result')).toContainText('It is not initialized yet');
   await expect(page.getByRole('button', { name: 'Use this folder' })).toBeHidden();
@@ -58,14 +58,14 @@ test('a folder that was never initialized cannot be used', async ({ page, hds })
   await expect(page.getByTestId('test-result')).toContainText('It is not initialized yet');
 });
 
-test('the number of files at the same time reaches the engine and stays', async ({ page, hds }) => {
-  const { server, hub } = hds;
-  await hds.ready();
+test('the number of files at the same time reaches the engine and stays', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
+  await hgds.ready();
   hub.add('acme/many', Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`part-${i}.safetensors`, 400_000])));
   hub.speed = 400_000;
   await signIn(page, server, '#/settings');
   await page.getByRole('radio', { name: '2', exact: true }).check();
-  await expect(page.getByText('Saved. HDS downloads 2 files at the same time.').first()).toBeVisible();
+  await expect(page.getByText('Saved. HGDS downloads 2 files at the same time.').first()).toBeVisible();
   await page.reload();
   await expect(page.getByRole('radio', { name: '2', exact: true })).toBeChecked();
   await page.goto(`${server.url}/#/model/acme/many`);
@@ -74,9 +74,9 @@ test('the number of files at the same time reaches the engine and stays', async 
   expect(hub.maxTransfers).toBe(2);
 });
 
-test('a new folder is for new downloads only, and other browsers see it', async ({ page, hds, browser }) => {
-  const { server, hub } = hds;
-  const call = await hds.ready();
+test('a new folder is for new downloads only, and other browsers see it', async ({ page, hgds, browser }) => {
+  const { server, hub } = hgds;
+  const call = await hgds.ready();
   const model = addSmall(hub);
   hub.add('acme/slow', { 'slow.safetensors': 3_000_000 });
   hub.speed = 300_000;
@@ -101,9 +101,9 @@ test('a new folder is for new downloads only, and other browsers see it', async 
 
 test.describe('with a token', () => {
   test.use({ token: 'hf_test_token' });
-  test('the token opens gated models and goes to the Hub only', async ({ page, hds }) => {
-    const { server, hub } = hds;
-    await hds.ready();
+  test('the token opens gated models and goes to the Hub only', async ({ page, hgds }) => {
+    const { server, hub } = hgds;
+    await hgds.ready();
     const model = hub.add('acme/gated', { 'model.safetensors': 200_000, 'config.json': '{}' }, { gated: 'manual' });
     await signIn(page, server, '#/settings');
     await expect(page.getByText('A token is set', { exact: true })).toBeVisible();

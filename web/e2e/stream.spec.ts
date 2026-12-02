@@ -28,7 +28,7 @@ test('a hidden tab gives its stream back, and a shown tab has the new list', asy
   await page.clock.runFor(1500);
   expect((await mock(page, (world) => world.streams())).open).toBe(0);
   // An old percentage in the tab would be wrong.
-  await expect(page).toHaveTitle('Downloads · HDS');
+  await expect(page).toHaveTitle('Downloads · HGDS');
   await mock(page, (world) => world.change('northwind/Aurora-30B-Instruct', { state: 'done' }));
   await page.clock.runFor(120_000);
   expect((await mock(page, (world) => world.streams())).opened).toBe(1);

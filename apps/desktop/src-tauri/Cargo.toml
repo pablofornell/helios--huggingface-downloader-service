@@ -1,12 +1,12 @@
 [package]
-name = "hds-desktop"
+name = "hgds-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
 
 [lib]
-name = "hds_desktop_lib"
+name = "hgds_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]

@@ -36,12 +36,12 @@ impl Config {
 pub fn load(dir: &Path) -> Config {
     match fs::read(dir.join(FILE_NAME)) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            eprintln!("hds-desktop: ignoring invalid {FILE_NAME}: {e}");
+            eprintln!("hgds-desktop: ignoring invalid {FILE_NAME}: {e}");
             Config::default()
         }),
         Err(e) => {
             if e.kind() != io::ErrorKind::NotFound {
-                eprintln!("hds-desktop: cannot read {FILE_NAME}: {e}");
+                eprintln!("hgds-desktop: cannot read {FILE_NAME}: {e}");
             }
             Config::default()
         }
@@ -82,7 +82,8 @@ mod tests {
 
     impl TempDir {
         fn new(name: &str) -> Self {
-            let p = std::env::temp_dir().join(format!("hds-desktop-{}-{name}", std::process::id()));
+            let p =
+                std::env::temp_dir().join(format!("hgds-desktop-{}-{name}", std::process::id()));
             let _ = fs::remove_dir_all(&p);
             fs::create_dir_all(&p).unwrap();
             Self(p)

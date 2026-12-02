@@ -2,8 +2,8 @@ import { addSmall, expect, signIn, test } from './fixtures';
 
 const box = /Search models/;
 
-test('search, filter, sort and load more', async ({ page, hds }) => {
-  const { server, hub } = hds;
+test('search, filter, sort and load more', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
   for (let i = 0; i < 65; i += 1) {
     const n = String(i).padStart(2, '0');
     hub.add(`acme/model-${n}`, { 'a.bin': 10 }, { likes: i, tags: i % 10 === 0 ? ['gguf'] : [] });
@@ -29,8 +29,8 @@ test('search, filter, sort and load more', async ({ page, hds }) => {
   await expect(page.getByRole('heading', { name: 'No models match' })).toBeVisible();
 });
 
-test('a pasted link opens the model at its revision', async ({ page, hds }) => {
-  const { server, hub } = hds;
+test('a pasted link opens the model at its revision', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
   const model = addSmall(hub);
   model.revisions['refs/pr/1'] = 'b'.repeat(40);
   await signIn(page, server);
@@ -57,8 +57,8 @@ test('a pasted link opens the model at its revision', async ({ page, hds }) => {
   await expect(page.getByText('The search text is too long.')).toBeVisible();
 });
 
-test('Hub trouble is explained, and trying again works', async ({ page, hds }) => {
-  const { server, hub } = hds;
+test('Hub trouble is explained, and trying again works', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
   addSmall(hub);
   hub.fail.api = 500;
   await signIn(page, server);
@@ -72,9 +72,9 @@ test('Hub trouble is explained, and trying again works', async ({ page, hds }) =
   await expect(page.getByTestId('models').getByRole('listitem')).toHaveCount(1);
 });
 
-test('model page: facts, presets and the files that a download takes', async ({ page, hds }) => {
-  const { server, hub } = hds;
-  await hds.ready();
+test('model page: facts, presets and the files that a download takes', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
+  await hgds.ready();
   const model = hub.add(
     'acme/Big-GGUF',
     {
@@ -99,9 +99,9 @@ test('model page: facts, presets and the files that a download takes', async ({ 
   expect(names).toEqual(['Big-Q8_0-00001-of-00002.gguf', 'Big-Q8_0-00002-of-00002.gguf', 'README.md', 'config.json', 'mmproj-Big-f16.gguf']);
 });
 
-test('an old name works: the badges and the folder use the new name', async ({ page, hds }) => {
-  const { server, hub } = hds;
-  await hds.ready();
+test('an old name works: the badges and the folder use the new name', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
+  await hgds.ready();
   addSmall(hub, 'new-org/small');
   hub.renamed.set('small', 'new-org/small');
   await signIn(page, server, '#/model/small');
@@ -111,9 +111,9 @@ test('an old name works: the badges and the folder use the new name', async ({ p
   await expect(page.getByText('This model is in your library')).toBeVisible({ timeout: 30_000 });
 });
 
-test('a gated model without a token', async ({ page, hds }) => {
-  const { server, hub } = hds;
-  await hds.ready();
+test('a gated model without a token', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
+  await hgds.ready();
   hub.add('acme/gated', { 'model.safetensors': 2000 }, { gated: 'auto' });
   await signIn(page, server, '#/model/acme/gated');
   await expect(page.getByText('No Hugging Face token is set on the server')).toBeVisible();
@@ -122,9 +122,9 @@ test('a gated model without a token', async ({ page, hds }) => {
   await expect(page.getByTestId('job-failed')).toContainText('Hugging Face refused access');
 });
 
-test('the download is exactly what the page showed, also when the author pushes meanwhile', async ({ page, hds }) => {
-  const { server, hub } = hds;
-  const call = await hds.ready();
+test('the download is exactly what the page showed, also when the author pushes meanwhile', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
+  const call = await hgds.ready();
   const model = addSmall(hub);
   await signIn(page, server, `#/model/${model.id}`);
   await expect(page.getByTestId('file-table')).toBeVisible();

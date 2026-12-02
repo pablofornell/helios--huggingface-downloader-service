@@ -1,4 +1,4 @@
-// Starts and stops a real hds-server with its own folders.
+// Starts and stops a real hgds-server with its own folders.
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { access, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
@@ -7,12 +7,12 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const PASSWORD = 'correct horse';
-export const BINARY = process.env.HDS_SERVER_BIN ?? fileURLToPath(new URL('../../target/release/hds-server', import.meta.url));
+export const BINARY = process.env.HGDS_SERVER_BIN ?? fileURLToPath(new URL('../../target/release/hgds-server', import.meta.url));
 const DIST = fileURLToPath(new URL('../dist/index.html', import.meta.url));
 
 export function checkBinary() {
   if (!existsSync(BINARY)) {
-    throw new Error(`No server binary at ${BINARY}.\nBuild it: pnpm build, then scripts/cargo-capped.sh build --release -p hds-server. Or set HDS_SERVER_BIN.`);
+    throw new Error(`No server binary at ${BINARY}.\nBuild it: pnpm build, then scripts/cargo-capped.sh build --release -p hgds-server. Or set HGDS_SERVER_BIN.`);
   }
 }
 
@@ -21,7 +21,7 @@ export function checkBinary() {
  */
 export async function makeServer({ port, hubBase, token, roots, home }) {
   checkBinary();
-  const dir = home ?? (await mkdtemp(join(tmpdir(), 'hds-real-')));
+  const dir = home ?? (await mkdtemp(join(tmpdir(), 'hgds-real-')));
   const data = join(dir, 'data');
   const share = join(dir, 'share');
   const models = join(share, 'models');
@@ -49,11 +49,11 @@ export async function makeServer({ port, hubBase, token, roots, home }) {
         env: {
           PATH: process.env.PATH,
           HOME: dir,
-          HDS_BIND: `127.0.0.1:${port}`,
-          HDS_PASSWORD: PASSWORD,
-          HDS_DATA_DIR: data,
-          HDS_ALLOWED_ROOTS: (roots ?? [share]).join(':'),
-          ...(hubBase ? { HDS_HF_BASE: hubBase } : {}),
+          HGDS_BIND: `127.0.0.1:${port}`,
+          HGDS_PASSWORD: PASSWORD,
+          HGDS_DATA_DIR: data,
+          HGDS_ALLOWED_ROOTS: (roots ?? [share]).join(':'),
+          ...(hubBase ? { HGDS_HF_BASE: hubBase } : {}),
           ...(token ? { HF_TOKEN: token } : {}),
         },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -94,7 +94,7 @@ export async function makeServer({ port, hubBase, token, roots, home }) {
       server.thaw();
       await server.stop();
       // `dir` comes from mkdtemp above.
-      if (!home && dir.includes('hds-real-')) await rm(dir, { recursive: true, force: true });
+      if (!home && dir.includes('hgds-real-')) await rm(dir, { recursive: true, force: true });
     },
 
     /** The bytes of a file below the models folder, or null. */
@@ -102,8 +102,8 @@ export async function makeServer({ port, hubBase, token, roots, home }) {
     list: (path) => readdir(join(models, path)).catch(() => []),
     exists: (path) => access(join(models, path)).then(() => true, () => false),
     makeFolder: (path) => mkdir(join(share, path), { recursive: true }),
-    hideMarker: () => rename(join(models, '.hds-root'), join(share, 'hidden-marker')),
-    restoreMarker: () => rename(join(share, 'hidden-marker'), join(models, '.hds-root')),
+    hideMarker: () => rename(join(models, '.hgds-root'), join(share, 'hidden-marker')),
+    restoreMarker: () => rename(join(share, 'hidden-marker'), join(models, '.hgds-root')),
     write: (path, text) => writeFile(join(models, path), text),
   };
   return server;

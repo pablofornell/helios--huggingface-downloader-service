@@ -49,7 +49,7 @@ test('signs out', async ({ page }) => {
 
 test('a server that is away gets its own screen and recovers', async ({ page }) => {
   await open(page, '#/', 'server-down');
-  await expect(page.getByText('The HDS server does not answer')).toBeVisible();
+  await expect(page.getByText('The HGDS server does not answer')).toBeVisible();
   await page.evaluate(() => (window as never as { __mock: { restore(): void } }).__mock.restore());
   await page.getByRole('button', { name: 'Try again now' }).click();
   await expect(page.getByRole('heading', { name: 'Find a model' })).toBeVisible();

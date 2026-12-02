@@ -1,6 +1,6 @@
 export type ThemeChoice = 'system' | 'light' | 'dark';
 
-const KEY = 'hds.theme';
+const KEY = 'hgds.theme';
 const media = window.matchMedia('(prefers-color-scheme: dark)');
 
 function read(): ThemeChoice {

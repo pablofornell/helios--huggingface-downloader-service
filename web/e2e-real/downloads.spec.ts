@@ -3,9 +3,9 @@ import { addSmall, expect, expectInLibrary, expectSaved, hero, overflow, progres
 const MODEL = 'acme/slow';
 const BIG = 4_000_000;
 
-test('a download shows its progress over the stream and ends with the same bytes', async ({ page, hds }) => {
-  const { server, hub } = hds;
-  await hds.ready();
+test('a download shows its progress over the stream and ends with the same bytes', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
+  await hgds.ready();
   const model = hub.add(MODEL, { 'config.json': '{"a":1}', 'empty.txt': '', 'sub/dir/model.safetensors': BIG, 'ünï cødé.txt': 'text' });
   hub.speed = 1_000_000;
   await signIn(page, server, `#/model/${MODEL}`);
@@ -31,19 +31,19 @@ test('a download shows its progress over the stream and ends with the same bytes
     )
     .toBeGreaterThan(4);
   await expect(page.getByTestId('total-speed')).toContainText(/[1-9].*[KM]B\/s/);
-  await expect(page).toHaveTitle(/^\d+% · Downloads · HDS$/);
+  await expect(page).toHaveTitle(/^\d+% · Downloads · HGDS$/);
   await expect(page.getByTestId('announcer')).toHaveText(`${MODEL} is downloaded.`, { timeout: 30_000 });
   expect(polls).toEqual([]);
   await expectInLibrary(page, MODEL);
   await expectSaved(server, model);
-  expect(await server.list('.hds')).toEqual([]);
+  expect(await server.list('.hgds')).toEqual([]);
   // The signed CDN address is used once per transfer and never with a token.
   expect(hub.log.some((item) => item.origin === 'cdn' && item.token === null)).toBe(true);
 });
 
-test('pause and resume continue the same file', async ({ page, hds }) => {
-  const { server, hub } = hds;
-  const call = await hds.ready();
+test('pause and resume continue the same file', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
+  const call = await hgds.ready();
   const model = hub.add(MODEL, { 'model.safetensors': BIG });
   hub.speed = 800_000;
   await call('POST', '/jobs', { model_id: MODEL });
@@ -65,9 +65,9 @@ test('pause and resume continue the same file', async ({ page, hds }) => {
   expect(ranges.at(-1)).toBeGreaterThan(BIG / 5);
 });
 
-test('a failure is explained, and retry ends the job', async ({ page, hds }) => {
-  const { server, hub } = hds;
-  const call = await hds.ready();
+test('a failure is explained, and retry ends the job', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
+  const call = await hgds.ready();
   const model = addSmall(hub, MODEL);
   hub.fail = { ...hub.fail, resolve: 403, match: 'model-00002' };
   await call('POST', '/jobs', { model_id: MODEL });
@@ -83,9 +83,9 @@ test('a failure is explained, and retry ends the job', async ({ page, hds }) => 
   await expectSaved(server, model);
 });
 
-test('wrong bytes never reach the model folder', async ({ page, hds }) => {
-  const { server, hub } = hds;
-  const call = await hds.ready();
+test('wrong bytes never reach the model folder', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
+  const call = await hgds.ready();
   const model = hub.add(MODEL, { 'model.safetensors': 300_000, 'config.json': '{}' });
   hub.fail.corrupt = true;
   await call('POST', '/jobs', { model_id: MODEL });
@@ -98,9 +98,9 @@ test('wrong bytes never reach the model folder', async ({ page, hds }) => {
   await expectSaved(server, model);
 });
 
-test('a dropped connection and a rate limit are waits, not failures', async ({ page, hds }) => {
-  const { server, hub } = hds;
-  const call = await hds.ready();
+test('a dropped connection and a rate limit are waits, not failures', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
+  const call = await hgds.ready();
   const model = hub.add(MODEL, { 'model.safetensors': 2_000_000 });
   hub.speed = 1_000_000;
   hub.fail.drop = 300_000;
@@ -115,15 +115,15 @@ test('a dropped connection and a rate limit are waits, not failures', async ({ p
   await expectSaved(server, model);
 });
 
-test('cancel deletes the unfinished files and keeps the finished ones', async ({ page, hds }) => {
-  const { server, hub } = hds;
-  const call = await hds.ready();
+test('cancel deletes the unfinished files and keeps the finished ones', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
+  const call = await hgds.ready();
   const model = hub.add(MODEL, { 'config.json': '{"keep":true}', 'model.safetensors': BIG });
   hub.speed = 400_000;
   const job = await call('POST', '/jobs', { model_id: MODEL });
   await signIn(page, server, '#/downloads');
   await expect.poll(() => progress(page, MODEL), { timeout: 20_000 }).toBeGreaterThan(5);
-  expect(await server.list('.hds')).toEqual([job.id]);
+  expect(await server.list('.hgds')).toEqual([job.id]);
   await page.getByRole('button', { name: `Cancel ${MODEL}` }).click();
   const dialog = page.getByRole('alertdialog', { name: 'Cancel this download?' });
   await expect(dialog).toContainText('deletes the unfinished files');
@@ -131,7 +131,7 @@ test('cancel deletes the unfinished files and keeps the finished ones', async ({
   await expect(dialog).toContainText(`${server.models}/${MODEL}`);
   await dialog.getByRole('button', { name: 'Cancel download' }).click();
   await expect(page.getByTestId('job-cancelled')).toBeVisible();
-  await expect.poll(() => server.list('.hds'), { timeout: 20_000 }).toEqual([]);
+  await expect.poll(() => server.list('.hgds'), { timeout: 20_000 }).toEqual([]);
   await expectSaved(server, model, ['config.json']);
   expect(hub.transfers).toBe(0);
   // The same model can start again. The finished file is found.
@@ -143,9 +143,9 @@ test('cancel deletes the unfinished files and keeps the finished ones', async ({
   await expectSaved(server, model);
 });
 
-test('a second download of a running model is refused and leads to the first', async ({ page, hds }) => {
-  const { server, hub } = hds;
-  const call = await hds.ready();
+test('a second download of a running model is refused and leads to the first', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
+  const call = await hgds.ready();
   hub.add(MODEL, { 'model.safetensors': BIG });
   hub.speed = 200_000;
   await call('POST', '/jobs', { model_id: MODEL });
@@ -158,9 +158,9 @@ test('a second download of a running model is refused and leads to the first', a
   await expect(hero(page)).toBeFocused();
 });
 
-test('a failed job that blocks a new one is explained', async ({ page, hds }) => {
-  const { server, hub } = hds;
-  const call = await hds.ready();
+test('a failed job that blocks a new one is explained', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
+  const call = await hgds.ready();
   const model = hub.add(MODEL, { 'model.safetensors': 200_000 });
   for (let i = 0; i < 6; i += 1) {
     hub.add(`acme/queue-${i}`, { 'model.safetensors': 200_000 });
@@ -187,9 +187,9 @@ test('a failed job that blocks a new one is explained', async ({ page, hds }) =>
   await expectSaved(server, model);
 });
 
-test('remove a failed job, then download again', async ({ page, hds }) => {
-  const { server, hub } = hds;
-  const call = await hds.ready();
+test('remove a failed job, then download again', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
+  const call = await hgds.ready();
   const model = hub.add(MODEL, { 'model.safetensors': 200_000 });
   hub.fail.resolve = 404;
   await call('POST', '/jobs', { model_id: MODEL });
@@ -197,7 +197,7 @@ test('remove a failed job, then download again', async ({ page, hds }) => {
   await page.getByRole('button', { name: `Remove ${MODEL}` }).click();
   await page.getByRole('alertdialog').getByRole('button', { name: 'Remove' }).click();
   await expect(page.getByRole('heading', { name: 'Nothing is downloading' })).toBeVisible();
-  await expect.poll(() => server.list('.hds')).toEqual([]);
+  await expect.poll(() => server.list('.hgds')).toEqual([]);
   hub.heal();
   await page.goto(`${server.url}/#/model/${MODEL}`);
   await page.getByRole('button', { name: 'Download', exact: true }).click();
@@ -205,9 +205,9 @@ test('remove a failed job, then download again', async ({ page, hds }) => {
   await expectSaved(server, model);
 });
 
-test('remove from history keeps the files', async ({ page, hds }) => {
-  const { server, hub } = hds;
-  const call = await hds.ready();
+test('remove from history keeps the files', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
+  const call = await hgds.ready();
   const model = addSmall(hub, MODEL);
   await call('POST', '/jobs', { model_id: MODEL });
   await signIn(page, server, '#/library');
@@ -220,9 +220,9 @@ test('remove from history keeps the files', async ({ page, hds }) => {
   await expect(page.getByRole('heading', { name: 'Your library is empty' })).toBeVisible();
 });
 
-test('very small models never stay in a wrong state', async ({ page, hds }) => {
-  const { server, hub } = hds;
-  await hds.ready();
+test('very small models never stay in a wrong state', async ({ page, hgds }) => {
+  const { server, hub } = hgds;
+  await hgds.ready();
   for (let i = 0; i < 2; i += 1) hub.add(`acme/tiny-${i}`, { 'model.safetensors': 50 });
   await signIn(page, server);
   // The answer to the click is slow, so the events about the finished job come first.

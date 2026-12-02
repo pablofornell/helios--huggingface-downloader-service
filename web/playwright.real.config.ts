@@ -1,7 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
 
 // The interface inside the real server binary, with a small fake Hugging Face. See docs/design.md.
-// HDS_SERVER_BIN picks another binary, HDS_REAL_PORT the first of 16 ports.
+// HGDS_SERVER_BIN picks another binary, HGDS_REAL_PORT the first of 16 ports.
 export default defineConfig({
   testDir: './e2e-real',
   globalSetup: './e2e-real/global-setup.ts',

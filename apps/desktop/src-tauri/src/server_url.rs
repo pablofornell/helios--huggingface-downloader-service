@@ -1,4 +1,4 @@
-//! Validation and normalization of the HDS server address typed by the user.
+//! Validation and normalization of the HGDS server address typed by the user.
 
 use std::fmt;
 
@@ -21,12 +21,12 @@ pub enum ServerUrlError {
 impl fmt::Display for ServerUrlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Empty => "Enter the address of your HDS server.",
+            Self::Empty => "Enter the address of your HGDS server.",
             Self::TooLong => "That address is too long.",
             Self::Invalid => "That does not look like a valid address. Try something like http://192.168.1.20:8080.",
             Self::UnsupportedScheme => "Only http:// and https:// addresses are supported.",
             Self::HasCredentials => "Remove the user name and password from the address.",
-            Self::ReservedHost => "That address is reserved for the app itself. Enter the address of your HDS server.",
+            Self::ReservedHost => "That address is reserved for the app itself. Enter the address of your HGDS server.",
         })
     }
 }
@@ -108,25 +108,25 @@ mod tests {
     #[test]
     fn accepts_http_and_https() {
         assert_eq!(ok("http://192.168.1.20:8080"), "http://192.168.1.20:8080");
-        assert_eq!(ok("https://hds.lan"), "https://hds.lan");
+        assert_eq!(ok("https://hgds.lan"), "https://hgds.lan");
     }
 
     #[test]
     fn normalizes_to_origin() {
         assert_eq!(
-            ok("  http://Hds.LAN:8080/app/page?x=1#frag  "),
-            "http://hds.lan:8080"
+            ok("  http://Hgds.LAN:8080/app/page?x=1#frag  "),
+            "http://hgds.lan:8080"
         );
-        assert_eq!(ok("http://hds.lan:80/"), "http://hds.lan");
-        assert_eq!(ok("https://hds.lan:443"), "https://hds.lan");
-        assert_eq!(ok("https://hds.lan:80"), "https://hds.lan:80");
+        assert_eq!(ok("http://hgds.lan:80/"), "http://hgds.lan");
+        assert_eq!(ok("https://hgds.lan:443"), "https://hgds.lan");
+        assert_eq!(ok("https://hgds.lan:80"), "https://hgds.lan:80");
         assert_eq!(ok("http://[::1]:3000/x"), "http://[::1]:3000");
     }
 
     #[test]
     fn assumes_http_without_scheme() {
         assert_eq!(ok("192.168.1.20:8080"), "http://192.168.1.20:8080");
-        assert_eq!(ok("hds.lan"), "http://hds.lan");
+        assert_eq!(ok("hgds.lan"), "http://hgds.lan");
     }
 
     #[test]
@@ -145,11 +145,11 @@ mod tests {
     #[test]
     fn rejects_other_schemes() {
         for s in [
-            "ftp://hds.lan",
+            "ftp://hgds.lan",
             "file:///etc/passwd",
             "javascript://%0Aalert(1)",
             "tauri://localhost",
-            "ws://hds.lan",
+            "ws://hgds.lan",
         ] {
             assert_eq!(normalize(s), Err(ServerUrlError::UnsupportedScheme), "{s}");
         }
@@ -164,9 +164,9 @@ mod tests {
     #[test]
     fn rejects_credentials() {
         for s in [
-            "http://user@hds.lan",
-            "http://user:pw@hds.lan",
-            "https://:pw@hds.lan",
+            "http://user@hgds.lan",
+            "http://user:pw@hgds.lan",
+            "https://:pw@hgds.lan",
         ] {
             assert_eq!(normalize(s), Err(ServerUrlError::HasCredentials), "{s}");
         }

@@ -3,7 +3,7 @@ import { gzipSync } from 'node:zlib';
 import { expect, test, type Page } from '@playwright/test';
 
 // The real production build, with the real client, under the strict CSP.
-const DIST = 'node_modules/.cache/hds-e2e-dist';
+const DIST = 'node_modules/.cache/hgds-e2e-dist';
 const job = {
   id: 'j1', model_id: 'org/name', revision: 'main', commit: 'a'.repeat(40), root: '/mnt/models',
   destination: '/mnt/models/org/name', state: 'running', wait_reason: null, error: null,

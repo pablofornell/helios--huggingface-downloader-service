@@ -1,0 +1,58 @@
+# HGDS server unit. Installed as /etc/systemd/system/hgds.service by deploy/install.sh.
+#
+# The unit does not depend on the NFS mount. HGDS itself checks the .hgds-root marker
+# and waits when the share is missing.
+#
+# ProtectSystem=full, not strict: strict needs ReadWritePaths=, which pins the share at
+# start. An automount that unmounts when idle and mounts again would then be lost.
+# File permissions keep the non-root hgds user out of other folders.
+#
+# The service runs as the hgds user. "install.sh --user NAME" overrides User= and Group= in
+# /etc/systemd/system/hgds.service.d/10-user.conf; this file stays as it is.
+#
+# ProtectHome, PrivateTmp and ProtectSystem hide or protect /home, /root, /run/user, /tmp,
+# /var/tmp, /usr, /etc and /boot. The download folder cannot be in any of them, and
+# install.sh refuses such a folder.
+
+[Unit]
+Description=HGDS, Huggingface Downloader Service
+Wants=network-online.target
+After=network-online.target remote-fs.target
+# Retry forever. Without this, repeated failures stop the restarts for good.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=hgds
+Group=hgds
+EnvironmentFile=/etc/hgds/hgds.env
+Environment=HGDS_DATA_DIR=/var/lib/hgds
+ExecStart=/usr/local/bin/hgds-server
+WorkingDirectory=/var/lib/hgds
+# Creates /var/lib/hgds (owned by hgds) and keeps it across restarts.
+StateDirectory=hgds
+UMask=0022
+Restart=on-failure
+RestartSec=5
+# The server stops its download queue and then leaves within about 5 seconds.
+TimeoutStopSec=20
+
+# Hardening
+NoNewPrivileges=yes
+# Host mounts made after start must reach the service.
+MountFlags=slave
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LockPersonality=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

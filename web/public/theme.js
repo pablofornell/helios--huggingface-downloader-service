@@ -3,7 +3,7 @@
 (function () {
   var choice = null;
   try {
-    choice = localStorage.getItem('hds.theme');
+    choice = localStorage.getItem('hgds.theme');
   } catch (e) {
     // Storage can be blocked. The system theme is the fallback.
   }

@@ -2,10 +2,10 @@ import { test as base, expect, type Browser, type BrowserContext, type Locator, 
 import { startHub, type Hub, type HubModel } from './hub.mjs';
 import { makeServer, PASSWORD, setUp, type Call, type Server } from './server.mjs';
 
-export const PORTS = Number(process.env.HDS_REAL_PORT ?? 18_700);
+export const PORTS = Number(process.env.HGDS_REAL_PORT ?? 18_700);
 
 /** One test has its own hub, server and folders. */
-export interface Hds {
+export interface Hgds {
   hub: Hub;
   server: Server;
   /** Starts a server with a download folder that is ready. */
@@ -17,10 +17,10 @@ interface Options {
   token: string | undefined;
 }
 
-export const test = base.extend<Options & { hds: Hds; watched: void }>({
+export const test = base.extend<Options & { hgds: Hgds; watched: void }>({
   token: [undefined, { option: true }],
 
-  hds: async ({ token }, use, info) => {
+  hgds: async ({ token }, use, info) => {
     const port = PORTS + info.parallelIndex * 3;
     const hub = await startHub({ port, cdnPort: port + 1 });
     const server = await makeServer({ port: port + 2, hubBase: hub.base, token });

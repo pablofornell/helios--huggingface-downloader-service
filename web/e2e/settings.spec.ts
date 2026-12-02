@@ -11,7 +11,7 @@ test('first run: choose, test, initialize, use', async ({ page }) => {
   await expect(page.getByTestId('test-result')).toContainText('nfs4');
   await page.getByRole('button', { name: 'Initialize' }).click();
   const dialog = page.getByRole('alertdialog', { name: 'Initialize this folder?' });
-  await expect(dialog).toContainText('.hds-root');
+  await expect(dialog).toContainText('.hgds-root');
   await dialog.getByRole('button', { name: 'Initialize folder' }).click();
   await page.getByRole('button', { name: 'Use this folder' }).click();
   await expect(page.getByText('This folder is in use')).toBeVisible();
@@ -114,7 +114,7 @@ test('theme follows the system and can be overridden', async ({ page }) => {
   await expect(root).toHaveAttribute('data-theme', 'light');
   await page.getByRole('radio', { name: 'Dark' }).check();
   await expect(root).toHaveAttribute('data-theme', 'dark');
-  expect(await page.evaluate(() => localStorage.getItem('hds.theme'))).toBe('dark');
+  expect(await page.evaluate(() => localStorage.getItem('hgds.theme'))).toBe('dark');
   await page.reload();
   await expect(root).toHaveAttribute('data-theme', 'dark');
   await page.getByRole('radio', { name: 'System' }).check();

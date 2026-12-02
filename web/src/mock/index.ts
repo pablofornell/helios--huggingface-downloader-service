@@ -39,7 +39,7 @@ export function installMock(): void {
     breakStorage('not_configured', null);
     storage.path = null;
   }
-  if (is('not-initialized')) breakStorage('not_initialized', 'The marker file .hds-root is missing.');
+  if (is('not-initialized')) breakStorage('not_initialized', 'The marker file .hgds-root is missing.');
   if (is('unavailable', 'waiting-storage')) breakStorage('unavailable', 'stat /mnt/models: Stale file handle (os error 116)');
   if (is('stalled', 'waiting-stalled')) breakStorage('stalled', 'The last check took longer than 10 s.');
   if (is('full')) storage.free_bytes = 16e9;
@@ -252,7 +252,7 @@ export function installMock(): void {
   if (is('expired')) setTimeout(() => (signedIn = false), 600);
   if (is('storage-drop')) {
     setTimeout(() => {
-      breakStorage('unavailable', 'The marker file .hds-root is missing.');
+      breakStorage('unavailable', 'The marker file .hgds-root is missing.');
       broadcast('storage', storage);
       const job = jobs.find((other) => other.state === 'running');
       if (job) {

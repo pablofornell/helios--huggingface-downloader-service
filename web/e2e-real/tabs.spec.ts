@@ -27,10 +27,10 @@ const answers = (page: Page) =>
   page.evaluate(async () => (await fetch('/api/jobs', { signal: AbortSignal.timeout(4000) })).status);
 
 // Eight tabs of one browser share six connections to the server. See e2e/visibility.ts for how a tab is hidden.
-test('eight tabs: only the visible one has a stream, and every tab still works', async ({ context, page, hds }) => {
+test('eight tabs: only the visible one has a stream, and every tab still works', async ({ context, page, hgds }) => {
   test.setTimeout(120_000);
-  const { server, hub } = hds;
-  const call = await hds.ready();
+  const { server, hub } = hgds;
+  const call = await hgds.ready();
   hub.add(MODEL, { 'model.safetensors': 4_000_000 });
   hub.speed = 100_000;
   await emulateVisibility(context);

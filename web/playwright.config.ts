@@ -2,7 +2,7 @@ import { defineConfig, devices } from '@playwright/test';
 
 // CHROMIUM_PATH points to a browser when the matching Playwright build is not installed.
 const executablePath = process.env.CHROMIUM_PATH || undefined;
-const MOCK_PORT = Number(process.env.HDS_E2E_PORT ?? 5187);
+const MOCK_PORT = Number(process.env.HGDS_E2E_PORT ?? 5187);
 const DIST_PORT = MOCK_PORT + 1;
 
 export default defineConfig({

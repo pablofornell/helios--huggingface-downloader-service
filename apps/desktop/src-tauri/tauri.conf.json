@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "HDS",
+  "productName": "HGDS",
   "version": "0.1.0",
-  "identifier": "com.helios.hds",
+  "identifier": "com.helios.hgds",
   "build": {
     "frontendDist": "../ui"
   },

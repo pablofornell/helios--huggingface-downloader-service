@@ -12,7 +12,7 @@ const GATED = 'meta-llama/Llama-3.1-8B-Instruct';
 const GGUF = 'bartowski/Meta-Llama-3.1-8B-Instruct-GGUF';
 await mkdir(out, { recursive: true });
 
-const server = await makeServer({ port: Number(process.env.HDS_REAL_PORT ?? 18_700) + 14, token: process.env.HF_TOKEN });
+const server = await makeServer({ port: Number(process.env.HGDS_REAL_PORT ?? 18_700) + 14, token: process.env.HF_TOKEN });
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
 const problems = [];
 let step = '';

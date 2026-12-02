@@ -1,4 +1,4 @@
-//! Checks that a server address belongs to an HDS server, before navigating to it.
+//! Checks that a server address belongs to an HGDS server, before navigating to it.
 //!
 //! The check is `GET {origin}/api/health`, which must answer 200 with JSON that has
 //! `"status": "ok"` and a `"version"` string. A bare TCP connect is not enough: a server
@@ -18,7 +18,7 @@ use crate::server_url::{describe_target, same_origin};
 /// Upper bound for the whole check: name lookup, connection, TLS, request and body.
 pub const TIMEOUT: Duration = Duration::from_secs(4);
 
-/// The health answer is a few dozen bytes. More than this is not an HDS server.
+/// The health answer is a few dozen bytes. More than this is not an HGDS server.
 const MAX_BODY: u64 = 4096;
 
 /// Why the address was not accepted.
@@ -30,8 +30,8 @@ pub enum Failure {
     Timeout,
     /// The HTTPS certificate is not trusted (self-signed, expired, wrong name...).
     Certificate,
-    /// Something answered, but not like HDS: wrong status, not JSON, dropped connection.
-    NotHds,
+    /// Something answered, but not like HGDS: wrong status, not JSON, dropped connection.
+    NotHgds,
     /// The server sent the client to another origin (`http://host`, `https://host`...).
     Redirect(String),
 }
@@ -43,7 +43,7 @@ impl Failure {
             Self::Unreachable(_) => "unreachable",
             Self::Timeout => "timeout",
             Self::Certificate => "certificate",
-            Self::NotHds => "not-hds",
+            Self::NotHgds => "not-hgds",
             Self::Redirect(_) => "redirect",
         }
     }
@@ -55,13 +55,13 @@ impl Failure {
                 "Could not reach {origin}. Check that it is running and that you are on the same network, or enter a different address."
             ),
             Self::Timeout => format!(
-                "{origin} did not answer in time. Check that it is the HDS server, that it is running and that you are on the same network, or enter a different address."
+                "{origin} did not answer in time. Check that it is the HGDS server, that it is running and that you are on the same network, or enter a different address."
             ),
             Self::Certificate => format!(
                 "{origin} uses a certificate that this computer does not trust, for example a self-signed one. Use an address with a trusted certificate."
             ),
-            Self::NotHds => format!(
-                "{origin} answered, but it is not an HDS server. Check the address and the port."
+            Self::NotHgds => format!(
+                "{origin} answered, but it is not an HGDS server. Check the address and the port."
             ),
             Self::Redirect(to) => format!(
                 "The server sent the app to a different address: {to}. Enter that address if you trust it."
@@ -90,7 +90,7 @@ fn probe(server: &Url) -> Result<(), Failure> {
         .timeout(TIMEOUT)
         // A LAN server is contacted directly, as the web view does.
         .no_proxy()
-        .user_agent(concat!("hds-desktop/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("hgds-desktop/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| Failure::Unreachable(e.to_string()))?;
     let health = server.join("/api/health").expect("static path");
@@ -105,7 +105,7 @@ fn probe(server: &Url) -> Result<(), Failure> {
         return Err(redirect_failure(server, &response));
     }
     if status != reqwest::StatusCode::OK {
-        return Err(Failure::NotHds);
+        return Err(Failure::NotHgds);
     }
     let mut body = Vec::new();
     response
@@ -115,16 +115,16 @@ fn probe(server: &Url) -> Result<(), Failure> {
             if is_timeout_io(&e) {
                 Failure::Timeout
             } else {
-                Failure::NotHds
+                Failure::NotHgds
             }
         })?;
     if body.len() as u64 > MAX_BODY || !is_health(&body) {
-        return Err(Failure::NotHds);
+        return Err(Failure::NotHgds);
     }
     Ok(())
 }
 
-/// The failure for a 3xx answer: another origin is named, anything else is not HDS.
+/// The failure for a 3xx answer: another origin is named, anything else is not HGDS.
 fn redirect_failure(server: &Url, response: &reqwest::blocking::Response) -> Failure {
     let target = response
         .headers()
@@ -133,7 +133,7 @@ fn redirect_failure(server: &Url, response: &reqwest::blocking::Response) -> Fai
         .and_then(|v| server.join(v).ok());
     match target {
         Some(to) if !same_origin(&to, server) => Failure::Redirect(describe_target(&to)),
-        _ => Failure::NotHds,
+        _ => Failure::NotHgds,
     }
 }
 
@@ -157,7 +157,7 @@ fn classify(e: reqwest::Error) -> Failure {
         return Failure::Unreachable(chain);
     }
     // Connected, then the connection broke or the answer was not HTTP.
-    Failure::NotHds
+    Failure::NotHgds
 }
 
 /// All messages of an error and its causes, `: ` separated.
@@ -278,21 +278,21 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_connection_is_not_hds() {
+    fn a_dropped_connection_is_not_hgds() {
         let s = stub(drop);
-        assert_eq!(check(&s.url), Err(Failure::NotHds));
+        assert_eq!(check(&s.url), Err(Failure::NotHgds));
     }
 
     #[test]
-    fn a_half_answer_is_not_hds() {
+    fn a_half_answer_is_not_hgds() {
         let s = stub(|mut c| {
             let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"sta");
         });
-        assert_eq!(check(&s.url), Err(Failure::NotHds));
+        assert_eq!(check(&s.url), Err(Failure::NotHgds));
     }
 
     #[test]
-    fn a_page_that_is_not_json_is_not_hds() {
+    fn a_page_that_is_not_json_is_not_hgds() {
         let s = stub(|c| {
             reply(
                 c,
@@ -301,11 +301,11 @@ mod tests {
                 "<html>hi</html>",
             )
         });
-        assert_eq!(check(&s.url), Err(Failure::NotHds));
+        assert_eq!(check(&s.url), Err(Failure::NotHgds));
     }
 
     #[test]
-    fn other_json_is_not_hds() {
+    fn other_json_is_not_hgds() {
         for body in [
             r#"{"status":"ok"}"#,
             r#"{"status":"ok","version":1}"#,
@@ -316,28 +316,28 @@ mod tests {
             "",
         ] {
             let s = json_server(body);
-            assert_eq!(check(&s.url), Err(Failure::NotHds), "{body}");
+            assert_eq!(check(&s.url), Err(Failure::NotHgds), "{body}");
         }
     }
 
     #[test]
-    fn a_status_other_than_200_is_not_hds() {
+    fn a_status_other_than_200_is_not_hgds() {
         for status in [
             "404 Not Found",
             "401 Unauthorized",
             "500 Internal Server Error",
         ] {
             let s = stub(move |c| reply(c, status, "", HEALTH));
-            assert_eq!(check(&s.url), Err(Failure::NotHds), "{status}");
+            assert_eq!(check(&s.url), Err(Failure::NotHgds), "{status}");
         }
     }
 
     #[test]
-    fn an_oversized_body_is_not_hds() {
+    fn an_oversized_body_is_not_hgds() {
         let pad = " ".repeat(10_000);
         let body: &'static str = Box::leak(format!("{HEALTH}{pad}").into_boxed_str());
         let s = json_server(body);
-        assert_eq!(check(&s.url), Err(Failure::NotHds));
+        assert_eq!(check(&s.url), Err(Failure::NotHgds));
     }
 
     #[test]
@@ -348,7 +348,7 @@ mod tests {
             while c.write_all(&chunk).is_ok() {}
         });
         let start = Instant::now();
-        assert_eq!(check(&s.url), Err(Failure::NotHds));
+        assert_eq!(check(&s.url), Err(Failure::NotHgds));
         assert!(start.elapsed() < Duration::from_secs(3));
     }
 
@@ -372,27 +372,27 @@ mod tests {
             reply(
                 c,
                 "301 Moved Permanently",
-                "Location: https://hds.example/api/health\r\n",
+                "Location: https://hgds.example/api/health\r\n",
                 "",
             )
         });
         assert_eq!(
             check(&s.url),
-            Err(Failure::Redirect("https://hds.example".into()))
+            Err(Failure::Redirect("https://hgds.example".into()))
         );
     }
 
     #[test]
-    fn a_redirect_to_a_relative_path_on_the_same_origin_is_not_hds() {
+    fn a_redirect_to_a_relative_path_on_the_same_origin_is_not_hgds() {
         let s = stub(|c| reply(c, "307 Temporary Redirect", "Location: /login\r\n", ""));
-        assert_eq!(check(&s.url), Err(Failure::NotHds));
+        assert_eq!(check(&s.url), Err(Failure::NotHgds));
         assert_eq!(s.hits.load(Ordering::SeqCst), 1, "redirect was followed");
     }
 
     #[test]
-    fn a_redirect_without_a_usable_location_is_not_hds() {
+    fn a_redirect_without_a_usable_location_is_not_hgds() {
         let s = stub(|c| reply(c, "302 Found", "", ""));
-        assert_eq!(check(&s.url), Err(Failure::NotHds));
+        assert_eq!(check(&s.url), Err(Failure::NotHgds));
     }
 
     #[test]
@@ -467,13 +467,13 @@ mod tests {
             (Failure::Unreachable("x".into()), "unreachable"),
             (Failure::Timeout, "timeout"),
             (Failure::Certificate, "certificate"),
-            (Failure::NotHds, "not-hds"),
+            (Failure::NotHgds, "not-hgds"),
             (Failure::Redirect("http://a.lan".into()), "redirect"),
         ] {
             assert_eq!(f.code(), code);
-            assert!(f.message("http://hds.lan").contains(match f {
+            assert!(f.message("http://hgds.lan").contains(match f {
                 Failure::Redirect(_) => "http://a.lan",
-                _ => "http://hds.lan",
+                _ => "http://hgds.lan",
             }));
         }
     }

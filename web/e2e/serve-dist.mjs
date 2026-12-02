@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const outDir = join(root, 'node_modules/.cache/hds-e2e-dist');
+const outDir = join(root, 'node_modules/.cache/hgds-e2e-dist');
 await build({ root, logLevel: 'warn', build: { outDir, emptyOutDir: true } });
 
 const types = {

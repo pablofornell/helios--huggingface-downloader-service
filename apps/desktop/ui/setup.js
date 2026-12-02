@@ -25,7 +25,7 @@
   function invoke(cmd, args) {
     var internals = window.__TAURI_INTERNALS__;
     if (!internals || typeof internals.invoke !== "function") {
-      return Promise.reject("This page must be opened inside the HDS desktop app.");
+      return Promise.reject("This page must be opened inside the HGDS desktop app.");
     }
     return internals.invoke(cmd, args);
   }
@@ -45,17 +45,17 @@
   } else if (params.get("error") === "timeout") {
     show(
       "error",
-      (server || "The server") + " did not answer in time. Check that it is the HDS server, that it is running and that you are on the same network, or enter a different address."
+      (server || "The server") + " did not answer in time. Check that it is the HGDS server, that it is running and that you are on the same network, or enter a different address."
     );
   } else if (params.get("error") === "certificate") {
     show(
       "error",
       (server || "The server") + " uses a certificate that this computer does not trust, for example a self-signed one. Use an address with a trusted certificate."
     );
-  } else if (params.get("error") === "not-hds") {
+  } else if (params.get("error") === "not-hgds") {
     show(
       "error",
-      (server || "The server") + " answered, but it is not an HDS server. Check the address and the port."
+      (server || "The server") + " answered, but it is not an HGDS server. Check the address and the port."
     );
   } else if (params.get("error") === "unreachable") {
     show(
@@ -76,7 +76,7 @@
     invoke("connect_server", { url: input.value })
       .then(function () {
         // The window is navigating to the server; keep the message until it does.
-        show("info", "Connected. Opening HDS...");
+        show("info", "Connected. Opening HGDS...");
       })
       .catch(function (err) {
         submit.disabled = false;

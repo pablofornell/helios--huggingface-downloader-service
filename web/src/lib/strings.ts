@@ -5,15 +5,15 @@ import { plural } from './format';
 
 export const S = {
   app: {
-    name: 'HDS',
+    name: 'HGDS',
     fullName: 'Huggingface Downloader Service',
     module: 'Helios module',
     skip: 'Skip to content',
     checking: 'Connecting to the server',
-    unreachableTitle: 'The HDS server does not answer',
+    unreachableTitle: 'The HGDS server does not answer',
     unreachableText: 'Check that the service is running and that you are on the right network. This page tries again by itself.',
     retryNow: 'Try again now',
-    titleOf: (page: string) => `${page} · HDS`,
+    titleOf: (page: string) => `${page} · HGDS`,
   },
 
   nav: {
@@ -26,7 +26,7 @@ export const S = {
     openPalette: 'Search or jump to',
     toDark: 'Use dark theme',
     toLight: 'Use light theme',
-    home: 'HDS, go to Discover',
+    home: 'HGDS, go to Discover',
     activeCount: (n: number) => `${plural(n, 'unfinished download')}`,
   },
 
@@ -103,11 +103,11 @@ export const S = {
 
   firstRun: {
     title: 'Set up your download folder',
-    text: 'HDS needs one folder on your network storage before it can download. This takes about a minute.',
+    text: 'HGDS needs one folder on your network storage before it can download. This takes about a minute.',
     steps: [
       { title: 'Choose a folder', text: 'Use a folder on your mounted share.' },
-      { title: 'Test it', text: 'HDS checks that it can write there.' },
-      { title: 'Initialize it', text: 'HDS marks the folder as the right one.' },
+      { title: 'Test it', text: 'HGDS checks that it can write there.' },
+      { title: 'Initialize it', text: 'HGDS marks the folder as the right one.' },
     ],
     action: 'Set up the folder',
   },
@@ -121,8 +121,8 @@ export const S = {
     openHint: 'Press Enter to open this model',
     clearSearch: 'Clear the search',
     unsupported: {
-      dataset: 'That is a dataset link. HDS downloads models only.',
-      space: 'That is a Space link. HDS downloads models only.',
+      dataset: 'That is a dataset link. HGDS downloads models only.',
+      space: 'That is a Space link. HGDS downloads models only.',
       link: 'That link is not a Hugging Face model. Use huggingface.co/owner/name.',
     },
     sort: 'Sort by',
@@ -179,7 +179,7 @@ export const S = {
     presetSafetensors: 'Safetensors only',
     presetSafetensorsText: 'Plus config and tokenizer files',
     presetCustom: 'Custom selection',
-    noStartTitle: 'HDS cannot tell which files you need',
+    noStartTitle: 'HGDS cannot tell which files you need',
     noStartText: 'There is no clear main file here, so nothing is selected yet. Choose what you need below.',
     presetHelpers: 'Draft models, LoRAs and other helper files are in the file list below.',
     presetGguf: 'One GGUF quantization',
@@ -213,7 +213,7 @@ export const S = {
     doesNotFit: (size: string) => `Needs ${size} more free space`,
     downloadAnyway: 'Download anyway',
     freeUnknown: 'Free space is not known now',
-    reserveNote: (size: string) => `HDS always keeps ${size} free. Unfinished downloads are counted too.`,
+    reserveNote: (size: string) => `HGDS always keeps ${size} free. Unfinished downloads are counted too.`,
     added: (id: string) => `${id} was added to Downloads.`,
     viewDownloads: 'View downloads',
     alreadyActive: 'This model is already in Downloads',
@@ -284,7 +284,7 @@ export const S = {
     actionsOf: (model: string) => `Actions for ${model}`,
     actionOn: (action: string, model: string) => `${action} ${model}`,
     cancelTitle: 'Cancel this download?',
-    cancelText: (model: string) => `HDS stops downloading ${model} and deletes the unfinished files. You cannot resume it after this.`,
+    cancelText: (model: string) => `HGDS stops downloading ${model} and deletes the unfinished files. You cannot resume it after this.`,
     cancelProgress: (done: string, total: string) => `${done} of ${total} is already downloaded.`,
     cancelKept: (n: number) => (n === 1 ? 'The 1 finished file stays in the model folder:' : `The ${n} finished files stay in the model folder:`),
     cancelConfirm: 'Cancel download',
@@ -332,7 +332,7 @@ export const S = {
     },
     network_retry: {
       title: 'Connection problem',
-      text: 'The connection to Hugging Face dropped. HDS is trying again and keeps what it already has.',
+      text: 'The connection to Hugging Face dropped. HGDS is trying again and keeps what it already has.',
     },
   } satisfies Record<WaitReason, { title: string; text: string }>,
 
@@ -340,7 +340,7 @@ export const S = {
     server: (message: string) => `Server message: ${message}`,
     generic: { title: 'Something went wrong', text: 'Try again. If it keeps failing, check the server log.' },
     byCode: {
-      offline: { title: 'The HDS server does not answer', text: 'Check your connection and that the service is running.' },
+      offline: { title: 'The HGDS server does not answer', text: 'Check your connection and that the service is running.' },
       timeout: { title: 'The server took too long', text: 'It may still finish the work. Look at the page again before you repeat the action.' },
       bad_response: { title: 'The answer was not understood', text: 'A proxy between you and the server may have a problem.' },
       invalid_request: { title: 'The server did not accept the request', text: 'Check the values and try again.' },
@@ -348,7 +348,7 @@ export const S = {
       path_not_allowed: { title: 'This path is not allowed', text: 'Choose an allowed folder, or a folder below it.' },
       unauthorized: { title: 'You are signed out', text: 'Sign in again to continue.' },
       invalid_password: { title: 'That password is not correct', text: 'Try again.' },
-      forbidden_origin: { title: 'The server refused this address', text: 'Open HDS at its own address, not through another site.' },
+      forbidden_origin: { title: 'The server refused this address', text: 'Open HGDS at its own address, not through another site.' },
       hf_forbidden: { title: 'Hugging Face refused access', text: 'The model is gated or private. Accept its terms on Hugging Face and check the token on the server.' },
       not_found: { title: 'Not found', text: 'It may have been removed already.' },
       hf_not_found: { title: 'Not found on Hugging Face', text: 'The model, revision or file does not exist any more.' },
@@ -392,7 +392,7 @@ export const S = {
   settings: {
     title: 'Settings',
     storage: 'Download folder',
-    storageText: 'HDS saves each model in its own folder here, as owner/name.',
+    storageText: 'HGDS saves each model in its own folder here, as owner/name.',
     path: 'Folder path',
     pathHint: (roots: string[]) =>
       roots.length === 1
@@ -414,7 +414,7 @@ export const S = {
     resultFor: (path: string) => `Test result for ${path}`,
     checks: {
       exists: ['The folder exists', 'The folder does not exist'],
-      writable: ['HDS can write here', 'HDS cannot write here'],
+      writable: ['HGDS can write here', 'HGDS cannot write here'],
       network: ['It is a network file system', 'It is not a network file system'],
       initialized: ['It is initialized', 'It is not initialized yet'],
     } as Record<'exists' | 'writable' | 'network' | 'initialized', [string, string]>,
@@ -422,12 +422,12 @@ export const S = {
     freeOf: (free: string, total: string) => `${free} free of ${total}`,
     space: 'Space',
     unknown: 'Unknown',
-    missingHint: 'Create the folder on the server first. HDS never creates it, so a missing mount cannot fill the local disk.',
+    missingHint: 'Create the folder on the server first. HGDS never creates it, so a missing mount cannot fill the local disk.',
     localTitle: 'This folder is not on a network file system',
     localText: 'Models would be saved on the server’s own disk. If you expected a network share, it is probably not mounted.',
     initTitle: 'Initialize this folder?',
-    initText: 'HDS writes one small hidden file, .hds-root, into the folder. Before it saves anything, HDS checks that this file is there.',
-    initWhy: 'If the network share is not mounted, the file is missing. HDS then stops, so it does not fill the server’s own disk.',
+    initText: 'HGDS writes one small hidden file, .hgds-root, into the folder. Before it saves anything, HGDS checks that this file is there.',
+    initWhy: 'If the network share is not mounted, the file is missing. HGDS then stops, so it does not fill the server’s own disk.',
     initSafe: 'Your existing files are not changed.',
     initConfirm: 'Initialize folder',
     initLocal: 'Warning: this folder is not on a network file system.',
@@ -435,10 +435,10 @@ export const S = {
     downloads: 'Downloads',
     parallel: 'Files at the same time',
     parallelText: 'More files can be faster on a fast connection. Fewer files are easier on slow storage.',
-    parallelSaved: (n: number) => `Saved. HDS downloads ${plural(n, 'file')} at the same time.`,
+    parallelSaved: (n: number) => `Saved. HGDS downloads ${plural(n, 'file')} at the same time.`,
     token: 'Hugging Face token',
     tokenSet: 'A token is set',
-    tokenSetText: 'HDS can download gated and private models that your account can access. The token never leaves the server.',
+    tokenSetText: 'HGDS can download gated and private models that your account can access. The token never leaves the server.',
     tokenMissing: 'No token is set',
     tokenMissingText: 'Public models work. Gated and private models need one. Set HF_TOKEN for the service on the server, then restart it.',
     appearance: 'Appearance',
@@ -468,7 +468,7 @@ export const S = {
 
   notFound: {
     title: 'Page not found',
-    text: 'This address does not exist in HDS.',
+    text: 'This address does not exist in HGDS.',
     action: 'Go to Discover',
   },
 
