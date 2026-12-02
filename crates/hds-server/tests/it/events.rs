@@ -145,8 +145,14 @@ async fn the_snapshot_comes_first_with_the_right_headers() {
             .keys()
             .collect::<Vec<_>>()
     );
-    let (_, storage) = status_json(api.get("/api/storage").await).await;
-    assert_eq!(snapshot["storage"], storage);
+    // Free space is live: other programs change it between the two reads.
+    let (_, mut storage) = status_json(api.get("/api/storage").await).await;
+    let mut seen = snapshot["storage"].clone();
+    for value in [&mut seen, &mut storage] {
+        assert!(value["free_bytes"].is_u64());
+        value["free_bytes"] = serde_json::Value::Null;
+    }
+    assert_eq!(seen, storage);
 }
 
 #[tokio::test]

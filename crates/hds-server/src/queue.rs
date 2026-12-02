@@ -187,6 +187,7 @@ struct Inner {
     active: Mutex<Option<Arc<Live>>>,
     /// Last check of the configured storage; `None` before the first one.
     checked: Mutex<Option<(String, Result<Space, StorageError>)>>,
+    check_turn: tokio::sync::Mutex<()>,
     /// Held while a snapshot is read and sent, so that events never overtake
     /// each other. Remembers the last storage event.
     emit: Mutex<Option<StorageStatus>>,
@@ -217,6 +218,7 @@ impl Queue {
             storage,
             active: Mutex::default(),
             checked: Mutex::default(),
+            check_turn: tokio::sync::Mutex::new(()),
             emit: Mutex::default(),
             events: broadcast::channel(EVENT_BUFFER).0,
             wake_scheduler: Notify::new(),
@@ -403,7 +405,7 @@ impl Queue {
         self.inner.storage_status()
     }
 
-    /// Checks the configured storage now (at most `probe_timeout`). Call after a
+    /// Checks the configured storage now (at most twice `probe_timeout`). Call after a
     /// settings change or an initialization.
     pub async fn refresh_storage(&self) -> StorageStatus {
         self.inner.check_storage().await;
@@ -577,7 +579,9 @@ impl Inner {
         }
     }
 
+    /// One at a time: an older result must not replace a newer one.
     async fn check_storage(&self) {
+        let _turn = self.check_turn.lock().await;
         match self.db.download_path() {
             Ok(Some(path)) => {
                 let result = self.storage.probe(&path).await;

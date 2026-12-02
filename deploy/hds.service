@@ -1,0 +1,51 @@
+# HDS server unit. Installed as /etc/systemd/system/hds.service by deploy/install.sh.
+#
+# The unit does not depend on the NFS mount. HDS itself checks the .hds-root marker
+# and waits when the share is missing.
+#
+# ProtectSystem=full, not strict: strict needs ReadWritePaths=, which pins the share at
+# start. An automount that unmounts when idle and mounts again would then be lost.
+# File permissions keep the non-root hds user out of other folders.
+
+[Unit]
+Description=HDS, Huggingface Downloader Service
+Wants=network-online.target
+After=network-online.target remote-fs.target
+# Retry forever. Without this, repeated failures stop the restarts for good.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=hds
+Group=hds
+EnvironmentFile=/etc/hds/hds.env
+Environment=HDS_DATA_DIR=/var/lib/hds
+ExecStart=/usr/local/bin/hds-server
+WorkingDirectory=/var/lib/hds
+# Creates /var/lib/hds (owned by hds) and keeps it across restarts.
+StateDirectory=hds
+UMask=0022
+Restart=on-failure
+RestartSec=5
+# The server stops its download queue and then leaves within about 5 seconds.
+TimeoutStopSec=20
+
+# Hardening
+NoNewPrivileges=yes
+# Host mounts made after start must reach the service.
+MountFlags=slave
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LockPersonality=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
