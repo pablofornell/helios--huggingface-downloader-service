@@ -121,3 +121,19 @@ test('a gated model without a token', async ({ page, hds }) => {
   await page.goto(`${server.url}/#/downloads`);
   await expect(page.getByTestId('job-failed')).toContainText('Hugging Face refused access');
 });
+
+test('the download is exactly what the page showed, also when the author pushes meanwhile', async ({ page, hds }) => {
+  const { server, hub } = hds;
+  const call = await hds.ready();
+  const model = addSmall(hub);
+  await signIn(page, server, `#/model/${model.id}`);
+  await expect(page.getByTestId('file-table')).toBeVisible();
+  const shown = model.commit;
+  model.revisions.before = shown;
+  model.commit = 'c'.repeat(40);
+  await page.getByRole('button', { name: 'Download', exact: true }).click();
+  await expect(page.getByText('This model is in your library')).toBeVisible({ timeout: 30_000 });
+  const { jobs } = await call('GET', '/jobs');
+  expect(jobs[0]).toMatchObject({ model_id: model.id, revision: 'main', commit: shown });
+  expect(hub.log.filter((item) => item.path.includes('/resolve/')).every((item) => item.path.includes(shown))).toBe(true);
+});

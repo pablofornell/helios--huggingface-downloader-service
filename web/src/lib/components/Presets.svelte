@@ -7,11 +7,14 @@
   let {
     presets,
     current,
+    helpers,
     available,
     onpick,
   }: {
     presets: Preset[];
     current: string | null;
+    /** The repository has helper files that are no choice here. */
+    helpers: boolean;
     available: number | null;
     onpick: (preset: Preset) => void;
   } = $props();
@@ -52,16 +55,16 @@
   {#if quants.length}
     <div class="mt-4">
       <p class="font-semibold">{S.model.presetGguf}</p>
-      <p class="text-sm text-ink-2">{withProjector ? S.model.presetGgufProjector : S.model.presetGgufText}</p>
+      <p class="text-sm text-ink-2">{withProjector ? S.model.presetGgufProjector : S.model.presetGgufText}{#if helpers}{' '}{S.model.presetHelpers}{/if}</p>
       <div class="mt-2 grid grid-cols-[repeat(auto-fill,minmax(8.75rem,1fr))] gap-2" data-testid="quants">
         {#each quants as preset (preset.id)}
           {@const on = current === preset.id}
           {@const quant = preset.quant!}
-          <label class={['preset flex items-center gap-2.5 rounded-ctl border px-2.5 py-1.5', on ? 'is-on' : 'border-line']}>
+          <label class={['preset flex items-center gap-2.5 rounded-ctl border px-2.5 py-1.5', quant.label.length > 13 && 'col-span-2', on ? 'is-on' : 'border-line']}>
             <input class="proxy-input" type="radio" name="preset" checked={on} onchange={() => onpick(preset)} />
             {@render dot(on)}
             <span class="min-w-0">
-              <span class="block truncate font-mono text-xs font-medium" title={quant.label}>{quant.label}</span>
+              <span class="block font-mono text-xs font-medium [overflow-wrap:anywhere]">{quant.label}</span>
               <span class={['nums block text-xs', tooBig(preset) ? 'text-danger' : 'text-ink-2']}>
                 {bytes(quant.size)}{#if !quant.complete}<span class="text-danger">{', '}{S.model.incomplete(quant.files.length, quant.parts)}</span>{:else if quant.parts > 1}{', '}{S.model.parts(quant.parts)}{/if}
                 {#if tooBig(preset)}<span class="sr-only">{S.model.tooBig}</span>{/if}

@@ -18,3 +18,21 @@ export async function overflow(page: Page): Promise<number> {
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
 }
+
+/** The handle that the mock gives to tests. */
+export interface World {
+  restore(): void;
+  drop(): void;
+  silence(on: boolean): void;
+  change(model: string, patch: { state?: string; done_bytes?: number }, tell?: boolean): void;
+  streams(): { open: number; opened: number };
+  requests: { method: string; path: string; body: Record<string, unknown> | null }[];
+  hang(path: string): void;
+  hold(request: string): void;
+  release(request: string): void;
+  held(request: string): number;
+}
+
+export async function mock<T>(page: Page, use: (world: World) => T): Promise<T> {
+  return page.evaluate(`(${use})(window.__mock)`) as Promise<T>;
+}

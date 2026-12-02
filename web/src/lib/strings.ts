@@ -1,6 +1,6 @@
 // Every word the user can read or hear (screen reader) lives in this file.
 
-import type { FileState, JobState, SortKey, StorageState, WaitReason } from './api/types';
+import type { FileState, Job, JobState, SortKey, StorageState, WaitReason } from './api/types';
 import { plural } from './format';
 
 export const S = {
@@ -179,6 +179,9 @@ export const S = {
     presetSafetensors: 'Safetensors only',
     presetSafetensorsText: 'Plus config and tokenizer files',
     presetCustom: 'Custom selection',
+    noStartTitle: 'HDS cannot tell which files you need',
+    noStartText: 'There is no clear main file here, so nothing is selected yet. Choose what you need below.',
+    presetHelpers: 'Draft models, LoRAs and other helper files are in the file list below.',
     presetGguf: 'One GGUF quantization',
     presetGgufText: 'Config and tokenizer files are always added.',
     presetGgufProjector: 'Config, tokenizer and vision projector files are always added.',
@@ -278,6 +281,7 @@ export const S = {
       cancel: 'Cancel',
       remove: 'Remove',
     },
+    actionsOf: (model: string) => `Actions for ${model}`,
     actionOn: (action: string, model: string) => `${action} ${model}`,
     cancelTitle: 'Cancel this download?',
     cancelText: (model: string) => `HDS stops downloading ${model} and deletes the unfinished files. You cannot resume it after this.`,
@@ -337,10 +341,11 @@ export const S = {
     generic: { title: 'Something went wrong', text: 'Try again. If it keeps failing, check the server log.' },
     byCode: {
       offline: { title: 'The HDS server does not answer', text: 'Check your connection and that the service is running.' },
+      timeout: { title: 'The server took too long', text: 'It may still finish the work. Look at the page again before you repeat the action.' },
       bad_response: { title: 'The answer was not understood', text: 'A proxy between you and the server may have a problem.' },
       invalid_request: { title: 'The server did not accept the request', text: 'Check the values and try again.' },
       invalid_path: { title: 'This path is not valid', text: 'Use a full path that starts with a slash.' },
-      path_not_allowed: { title: 'This path is not allowed', text: 'Choose a folder below one of the allowed roots.' },
+      path_not_allowed: { title: 'This path is not allowed', text: 'Choose an allowed folder, or a folder below it.' },
       unauthorized: { title: 'You are signed out', text: 'Sign in again to continue.' },
       invalid_password: { title: 'That password is not correct', text: 'Try again.' },
       forbidden_origin: { title: 'The server refused this address', text: 'Open HDS at its own address, not through another site.' },
@@ -389,7 +394,10 @@ export const S = {
     storage: 'Download folder',
     storageText: 'HDS saves each model in its own folder here, as owner/name.',
     path: 'Folder path',
-    pathHint: (roots: string[]) => `Must be below ${roots.join(' or ')}`,
+    pathHint: (roots: string[]) =>
+      roots.length === 1
+        ? `Use this folder or a folder below it: ${roots[0]}`
+        : `Use one of these folders or a folder below it: ${roots.join(', ')}`,
     current: 'In use now',
     notSet: 'No folder yet',
     test: 'Test',
@@ -533,6 +541,10 @@ export const taskName = (tag: string): string =>
   S.tasks[tag] ?? tag.split('-').map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
 
 export const libraryName = (tag: string): string => S.libraries[tag] ?? tag;
+
+/** The state of a job in words. A job that waits says what it waits for. */
+export const stateText = (job: Job): string =>
+  job.wait_reason ? S.wait[job.wait_reason].title : S.jobState[job.state];
 
 export interface Explained {
   title: string;

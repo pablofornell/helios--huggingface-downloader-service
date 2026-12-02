@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { AURORA, open, ORION } from './helpers';
+import { AURORA, mock, open, ORION } from './helpers';
 
 test('shows facts and starts with safetensors', async ({ page }) => {
   await open(page, '#/model/northwind/Aurora-30B-Instruct', 'empty');
@@ -134,4 +134,36 @@ test('a newer commit than the one in the library is shown', async ({ page }) => 
   await expect(page.getByText('You have files from this commit.')).toBeVisible();
   await open(page, '#/model/fjord/rerank-fjord-m?revision=v2');
   await expect(page.getByText('This revision is at a different commit.')).toBeVisible();
+});
+
+test('a download is fixed to the commit that the page shows', async ({ page }) => {
+  await open(page, AURORA, 'empty');
+  const shown = await page.getByRole('complementary', { name: 'Details' }).locator('.font-mono').textContent();
+  await page.getByRole('button', { name: 'Download', exact: true }).click();
+  await expect(page.getByTestId('announcer')).toContainText('was added');
+  const sent = (await mock(page, (world) => world.requests)).find((item) => item.method === 'POST' && item.path === '/jobs');
+  expect(sent?.body?.commit).toMatch(/^[0-9a-f]{40}$/);
+  expect(String(sent?.body?.commit).slice(0, 7)).toBe(shown);
+  expect(sent?.body?.revision).toBe('main');
+});
+
+test('when no file is clearly the model, nothing is selected and the page says so', async ({ page }) => {
+  await open(page, ORION, 'helpers-only');
+  await expect(page.getByText('HDS cannot tell which files you need')).toBeVisible();
+  await expect(page.getByTestId('presets').getByRole('radio', { checked: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Download', exact: true })).toBeDisabled();
+  await page.getByLabel('Select Orion-8B-LoRA.gguf').check();
+  await expect(page.getByText('HDS cannot tell which files you need')).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Download', exact: true })).toBeEnabled();
+});
+
+test('helper files are no choice of their own beside a model', async ({ page }) => {
+  await open(page, ORION, 'helpers');
+  await expect(page.getByRole('radio', { name: /Q4_K_M/ })).toHaveCount(1);
+  await expect(page.getByRole('radio', { name: /Q4_K_M/ })).toBeChecked();
+  await expect(page.getByTestId('quants')).not.toContainText('mtp');
+  // A helper with the same quantization must not change the label of the model.
+  await expect(page.getByTestId('quants').getByText('Q4_K_M', { exact: true })).toBeVisible();
+  await expect(page.getByText('other helper files are in the file list below')).toBeVisible();
+  await expect(page.getByLabel('Select mtp-Orion-8B-Q4_K_M.gguf')).not.toBeChecked();
 });

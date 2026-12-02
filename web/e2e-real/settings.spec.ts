@@ -5,7 +5,7 @@ test('first run: test, initialize and use a folder', async ({ page, hds }) => {
   const model = addSmall(hub);
   await signIn(page, server);
   await page.getByRole('link', { name: 'Set up the folder' }).click();
-  await expect(page.getByText(`Must be below ${server.share}`)).toBeVisible();
+  await expect(page.getByText(`Use this folder or a folder below it: ${server.share}`)).toBeVisible();
   const path = page.getByLabel('Folder path');
   const test = page.getByRole('button', { name: 'Test', exact: true });
   const result = page.getByTestId('test-result');

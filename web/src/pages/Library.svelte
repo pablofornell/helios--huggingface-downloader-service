@@ -1,13 +1,16 @@
 <script lang="ts">
   import FolderCheck from '@lucide/svelte/icons/folder-check';
   import Trash2 from '@lucide/svelte/icons/trash-2';
+  import { untrack } from 'svelte';
   import { removeFromLibrary } from '../lib/actions';
+  import { ApiError } from '../lib/api/client';
   import CopyButton from '../lib/components/CopyButton.svelte';
   import EmptyState from '../lib/components/EmptyState.svelte';
   import ErrorState from '../lib/components/ErrorState.svelte';
   import FirstRun from '../lib/components/FirstRun.svelte';
   import ModelName from '../lib/components/ModelName.svelte';
   import { bytes, fullDate, relative, shortCommit } from '../lib/format';
+  import { byFolder, folderSize } from '../lib/library';
   import { live } from '../lib/state/live.svelte';
   import { href } from '../lib/state/router.svelte';
   import { S } from '../lib/strings';
@@ -15,14 +18,32 @@
   let filter = $state('');
   const needle = $derived(filter.trim().toLowerCase());
   const shown = $derived(live.done.filter((job) => job.model_id.toLowerCase().includes(needle)));
-  const total = $derived(live.done.reduce((sum, job) => sum + job.total_bytes, 0));
+
+  // Two downloads of one model write to the same folder, so they are one model on the disk.
+  const folders = $derived(byFolder(live.done));
+  const total = $derived(folders.reduce((sum, jobs) => sum + folderSize(jobs, live.files), 0));
+
+  // Only the file lists say which files two downloads share.
+  const asked = new Set<string>();
+  $effect(() => {
+    for (const jobs of folders) {
+      if (jobs.length < 2) continue;
+      for (const { id } of jobs) {
+        if (asked.has(id) || untrack(() => live.files[id])) continue;
+        asked.add(id);
+        live.loadFiles(id).catch((error) => {
+          if (!(error instanceof ApiError)) throw error;
+        });
+      }
+    }
+  });
 </script>
 
 <div class="page pt-7 pb-16">
   <div class="flex flex-wrap items-end justify-between gap-3">
     <div>
       <h1 tabindex="-1" class="text-2xl font-semibold tracking-tight">{S.library.title}</h1>
-      {#if live.done.length}<p class="nums mt-0.5 text-ink-2">{S.library.intro(live.done.length, bytes(total))}</p>{/if}
+      {#if live.done.length}<p class="nums mt-0.5 text-ink-2">{S.library.intro(folders.length, bytes(total))}</p>{/if}
     </div>
     {#if live.done.length > 3}
       <input type="search" class="input sm:w-72!" bind:value={filter} placeholder={S.library.filter} aria-label={S.library.filter} />

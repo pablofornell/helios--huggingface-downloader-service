@@ -10,6 +10,8 @@ export interface Server {
   pid(): number | null;
   start(): Promise<void>;
   stop(): Promise<number>;
+  freeze(): void;
+  thaw(): void;
   cleanUp(): Promise<void>;
   read(path: string): Promise<Uint8Array | null>;
   list(path: string): Promise<string[]>;

@@ -94,21 +94,18 @@
 
   const use = () =>
     run('use', async () => {
-      session.settings = await api.saveSettings({ download_path: trimmed });
+      await session.saveSettings({ download_path: trimmed });
       edited = false;
       toasts.show({ kind: 'ok', title: T.saved });
     });
 
   async function setParallel(n: number) {
-    const before = session.settings;
-    if (!before || n === before.parallel_files) return;
-    session.settings = { ...before, parallel_files: n };
+    if (n === session.settings?.parallel_files) return;
     savingParallel = n;
     try {
-      session.settings = await api.saveSettings({ parallel_files: n });
+      await session.saveSettings({ parallel_files: n });
       toasts.show({ kind: 'ok', title: T.parallelSaved(n) });
     } catch (error) {
-      session.settings = before;
       showError(error);
     } finally {
       savingParallel = null;
@@ -169,7 +166,7 @@
         <form class="mt-4" onsubmit={test}>
           <label class="font-semibold" for="path">{T.path}</label>
           <div class="mt-1.5 flex flex-wrap gap-2">
-            <input id="path" class="input min-w-0 flex-1 basis-60 font-mono text-sm!" bind:value={path} oninput={() => { edited = true; problem = null; }} placeholder="{settings.allowed_roots[0] ?? '/mnt'}/models" aria-describedby="path-hint path-problem" aria-invalid={problem ? 'true' : undefined} autocomplete="off" autocapitalize="off" spellcheck="false" />
+            <input id="path" class="input min-w-0 flex-1 basis-60 font-mono text-sm!" bind:value={path} oninput={() => { edited = true; problem = null; }} placeholder={settings.allowed_roots[0] ?? '/mnt/models'} aria-describedby="path-hint path-problem" aria-invalid={problem ? 'true' : undefined} autocomplete="off" autocapitalize="off" spellcheck="false" />
             <button type="submit" class="btn min-h-10 max-sm:w-full {step === 1 ? 'btn-primary' : ''}" disabled={!trimmed || working !== null}>{#if working === 'test'}<Spinner size={16} />{T.testing}{:else}{T.test}{/if}</button>
           </div>
           <p id="path-hint" class="mt-1.5 text-sm text-ink-3">{T.pathHint(settings.allowed_roots)}</p>

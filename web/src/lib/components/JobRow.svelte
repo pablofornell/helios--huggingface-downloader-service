@@ -3,7 +3,7 @@
   import type { Job } from '../api/types';
   import { bytes, fraction, fullDate, percent, relative } from '../format';
   import { href } from '../state/router.svelte';
-  import { explain, S } from '../strings';
+  import { explain, S, stateText } from '../strings';
   import JobActions from './JobActions.svelte';
   import JobFiles from './JobFiles.svelte';
   import ModelName from './ModelName.svelte';
@@ -29,7 +29,7 @@
           <a class="rounded hover:underline" href={href.model(job.model_id, job.revision)}><ModelName id={job.model_id} /></a>
         </h3>
         <p class="nums mt-0.5 flex flex-wrap gap-x-2 text-sm text-ink-2">
-          <span class="font-semibold {job.state === 'failed' ? 'text-danger' : 'text-ink'}">{position ? S.downloads.position(position) : S.jobState[job.state]}</span>
+          <span data-testid="job-state" class="font-semibold {job.state === 'failed' ? 'text-danger' : wait ? 'text-sun-ink' : 'text-ink'}">{position && !wait ? S.downloads.position(position) : stateText(job)}</span>
           <span>{job.done_bytes > 0 ? `${percent(job.done_bytes, job.total_bytes)}%, ${S.downloads.ofTotal(bytes(job.done_bytes), bytes(job.total_bytes))}` : bytes(job.total_bytes)}</span>
           <span class="text-ink-3" title={fullDate(job.created_at)}>{S.downloads.added(relative(job.created_at))}</span>
         </p>

@@ -55,8 +55,8 @@
         return S.nav[route.name];
     }
   });
-  // The tab shows the progress, so a background download stays in view.
-  const first = $derived(live.running[0]);
+  // The tab shows the progress. A hidden tab gets no news, so it shows none instead of an old number.
+  const first = $derived(live.asleep ? undefined : live.running[0]);
   const progress = $derived(first ? `${percent(first.done_bytes, first.total_bytes)}% · ` : '');
 
   function onkeydown(event: KeyboardEvent) {

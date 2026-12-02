@@ -18,6 +18,8 @@ class Live {
   loaded = $state(false);
   error = $state.raw<ApiError | null>(null);
   connection = $state<'connecting' | 'live' | 'lost'>('connecting');
+  /** The tab is hidden and gets no news, so fast numbers are not current. */
+  asleep = $state(false);
   /** Grows with every snapshot: file lists from before may be old. */
   epoch = $state(0);
   /** Ids with a request in flight. */
@@ -36,8 +38,9 @@ class Live {
     if (this.#disconnect) return;
     this.#disconnect = connectEvents({
       onOpen: () => {
-        clearTimeout(this.#lostTimer);
-        this.#lostTimer = undefined;
+        this.#forgetLost();
+        if (this.asleep) this.speeds = [];
+        this.asleep = false;
         if (this.connection === 'lost') toasts.announce(S.connection.back);
         this.connection = 'live';
         this.error = null;
@@ -47,6 +50,12 @@ class Live {
         this.#lostTimer ??= setTimeout(() => {
           this.connection = 'lost';
         }, 1500);
+      },
+      onPause: () => {
+        // Closed on purpose. This is not a lost connection.
+        this.#forgetLost();
+        this.connection = 'connecting';
+        this.asleep = true;
       },
       probe: () => this.refresh(),
       onSnapshot: ({ jobs, storage }) => {
@@ -67,6 +76,7 @@ class Live {
       },
     });
     this.#sampler = setInterval(() => {
+      if (this.asleep) return;
       this.speeds = [...this.speeds.slice(-(HISTORY - 1)), this.totalSpeed];
     }, 1000);
   }
@@ -75,8 +85,8 @@ class Live {
     this.#disconnect?.();
     this.#disconnect = null;
     clearInterval(this.#sampler);
-    clearTimeout(this.#lostTimer);
-    this.#lostTimer = undefined;
+    this.#forgetLost();
+    this.asleep = false;
     this.jobs = [];
     this.files = {};
     this.storage = null;
@@ -86,6 +96,11 @@ class Live {
     this.speeds = [];
     this.busy = new Set();
     this.#jobEvents.clear();
+  }
+
+  #forgetLost(): void {
+    clearTimeout(this.#lostTimer);
+    this.#lostTimer = undefined;
   }
 
   #count(id?: string): void {

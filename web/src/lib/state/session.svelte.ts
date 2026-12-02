@@ -1,4 +1,4 @@
-import { api, ApiError, setUnauthorizedHandler } from '../api/client';
+import { api, ApiError, setUnauthorizedHandler, type SettingsChange } from '../api/client';
 import type { Settings } from '../api/types';
 import { live } from './live.svelte';
 
@@ -9,6 +9,9 @@ class Session {
   notice = $state<'expired' | 'signed_out' | null>(null);
   settings = $state.raw<Settings | null>(null);
   settingsError = $state.raw<ApiError | null>(null);
+
+  /** Grows with each change here. An answer to an older question is out of date. */
+  #change = 0;
 
   constructor() {
     setUnauthorizedHandler(() => this.#expire());
@@ -23,7 +26,7 @@ class Session {
       if (!(error instanceof ApiError)) throw error;
       if (error.status === 401) {
         this.phase = 'signed_out';
-      } else if (error.code === 'offline' || error.status >= 502) {
+      } else if (error.status === 0 || error.status >= 502) {
         this.phase = 'unreachable';
       } else {
         // The session works, only the settings do not.
@@ -40,13 +43,35 @@ class Session {
   }
 
   async loadSettings(): Promise<void> {
+    const change = this.#change;
     this.settingsError = null;
     try {
-      this.settings = await api.settings();
+      const settings = await api.settings();
+      if (change === this.#change) this.settings = settings;
     } catch (error) {
       if (error instanceof ApiError) this.settingsError = error;
       else throw error;
     }
+  }
+
+  /** The number of files shows at once. A new folder shows when the server has accepted it. */
+  async saveSettings(wanted: SettingsChange): Promise<void> {
+    const before = this.settings?.parallel_files;
+    this.#change += 1;
+    this.#showParallel(wanted.parallel_files);
+    try {
+      const settings = await api.saveSettings(wanted);
+      if (this.phase === 'signed_in') this.settings = settings;
+    } catch (error) {
+      if (wanted.parallel_files) this.#showParallel(before);
+      throw error;
+    } finally {
+      this.#change += 1;
+    }
+  }
+
+  #showParallel(parallel_files: number | undefined): void {
+    if (this.settings && parallel_files) this.settings = { ...this.settings, parallel_files };
   }
 
   async logout(): Promise<void> {
@@ -67,6 +92,7 @@ class Session {
 
   #leave(notice: 'expired' | 'signed_out'): void {
     live.stop();
+    this.#change += 1;
     this.notice = notice;
     this.settings = null;
     this.phase = 'signed_out';

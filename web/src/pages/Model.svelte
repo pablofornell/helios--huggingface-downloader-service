@@ -22,14 +22,14 @@
   import SpaceMeter from '../lib/components/SpaceMeter.svelte';
   import Spinner from '../lib/components/Spinner.svelte';
   import TaskTag from '../lib/components/TaskTag.svelte';
-  import { buildPresets, defaultPreset, sameSelection, type Preset } from '../lib/files';
+  import { buildPresets, defaultPreset, quantSets, sameSelection, type Preset } from '../lib/files';
   import { bytes, count, fullDate, percent, relative, shortCommit } from '../lib/format';
   import { hubUrl } from '../lib/modelref';
   import { live } from '../lib/state/live.svelte';
   import { href, router } from '../lib/state/router.svelte';
   import { session } from '../lib/state/session.svelte';
   import { toasts } from '../lib/state/toasts.svelte';
-  import { explain, S } from '../lib/strings';
+  import { explain, S, stateText } from '../lib/strings';
 
   let { id, revision }: { id: string; revision: string } = $props();
 
@@ -77,6 +77,8 @@
   });
 
   const presets = $derived(model ? buildPresets(model.files) : []);
+  const noStart = $derived(presets.length > 0 && !defaultPreset(presets) && selected.size === 0);
+  const helpers = $derived(Boolean(model && presets.some((preset) => preset.quant) && quantSets(model.files).some((set) => set.helper && !presets.some((preset) => preset.quant?.key === set.key))));
   const current = $derived(presets.find((preset) => sameSelection(preset.paths, selected))?.id ?? null);
   const size = $derived(
     model ? model.files.reduce((sum, file) => sum + (selected.has(file.path) ? file.size : 0), 0) : 0,
@@ -118,7 +120,12 @@
     sendError = null;
     try {
       const all = selected.size === model.files.length;
-      const job = await api.createJob(model.id, model.revision, all ? null : model.files.map((file) => file.path).filter((path) => selected.has(path)));
+      const job = await api.createJob({
+        model_id: model.id,
+        revision: model.revision,
+        commit: model.commit,
+        files: all ? null : model.files.map((file) => file.path).filter((path) => selected.has(path)),
+      });
       live.add(job);
       toasts.show({
         kind: 'ok',
@@ -204,7 +211,7 @@
         {#if active}
           <a href={href.downloads(active.id)} class="card flex items-center gap-3.5 px-4 py-3 hover:bg-raised">
             <RayDial size={36} value={active.done_bytes / Math.max(1, active.total_bytes)} tone={active.state === 'paused' ? 'muted' : 'sun'} />
-            <span class="min-w-0 flex-1"><span class="block font-semibold">{S.model.alreadyActive}</span><span class="nums block text-sm text-ink-2">{S.model.alreadyActiveText(S.jobState[active.state], percent(active.done_bytes, active.total_bytes))}</span></span>
+            <span class="min-w-0 flex-1"><span class="block font-semibold">{S.model.alreadyActive}</span><span class="nums block text-sm text-ink-2">{S.model.alreadyActiveText(stateText(active), percent(active.done_bytes, active.total_bytes))}</span></span>
             <ChevronRight size={18} class="text-ink-3" aria-hidden="true" />
           </a>
         {:else if failedBefore}
@@ -229,7 +236,10 @@
           <p id="revision-hint" class="text-sm text-ink-3">{S.model.revisionHint}</p>
         </form>
 
-        {#if model.files.length}<Presets {presets} {current} available={live.available} onpick={pick} />{/if}
+        {#if model.files.length}
+          {#if noStart}<Notice tone="info" title={S.model.noStartTitle}><p>{S.model.noStartText}</p></Notice>{/if}
+          <Presets {presets} {current} {helpers} available={live.available} onpick={pick} />
+        {/if}
 
         <section aria-labelledby="files-title">
           <div class="mb-2.5 flex flex-wrap items-end justify-between gap-x-4 gap-y-1">

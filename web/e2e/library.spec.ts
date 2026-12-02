@@ -33,3 +33,10 @@ test('empty, loading and lost', async ({ page }) => {
   await open(page, '#/library', 'lost');
   await expect(page.getByText('No connection to the server')).toBeVisible();
 });
+
+test('downloads into the same folder count as one model, and shared files once', async ({ page }) => {
+  await open(page, '#/library', 'twice');
+  await expect(page.getByTestId('library').getByRole('listitem')).toHaveCount(4);
+  // Orion: Q4_K_M 4.92 GB (twice, counted once) and Q8_0 8.54 GB in one folder. Fjord: 16.8 GB.
+  await expect(page.locator('main h1 + p')).toHaveText('2 models, 30.2 GB');
+});

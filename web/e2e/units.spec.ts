@@ -72,6 +72,22 @@ test('model references', () => {
   expect(parseInput('https://huggingface.co/docs/x')).toMatchObject({ kind: 'unsupported', what: 'link' });
   expect(parseInput('https://evil.example/huggingface.co/a/b')).toMatchObject({ kind: 'unsupported' });
   expect(parseInput('https://huggingface.co.evil.example/a/b')).toMatchObject({ kind: 'unsupported' });
+  // Every kind of link that names a revision opens that revision.
+  for (const view of ['tree', 'blob', 'resolve', 'raw', 'commit', 'commits', 'blame']) {
+    expect(parseInput(`https://huggingface.co/a/b/${view}/v2/x.json`), view).toMatchObject({ id: 'a/b', revision: 'v2' });
+    expect(parseInput(`https://huggingface.co/gpt2/${view}/v2/x.json`), view).toMatchObject({ id: 'gpt2', revision: 'v2' });
+  }
+  expect(parseInput('https://huggingface.co/a/b/resolve/refs/pr/1/x.json')).toMatchObject({ revision: 'refs/pr/1' });
+  expect(parseInput('https://huggingface.co/a/b/discussions/3')).toMatchObject({ id: 'a/b', revision: null });
+  // Old models have no owner. Pages of the Hub are no models.
+  expect(parseInput('huggingface.co/gpt2')).toMatchObject({ kind: 'model', id: 'gpt2', revision: null, explicit: true });
+  expect(parseInput('https://huggingface.co/gpt2/')).toMatchObject({ kind: 'model', id: 'gpt2' });
+  expect(parseInput('https://hf.co/gpt2?x=1')).toMatchObject({ kind: 'model', id: 'gpt2' });
+  for (const page of ['', 'models', 'models?search=gpt2', 'docs', 'docs/hub', 'tasks', 'papers', 'blog', 'pricing', 'settings/tokens', 'Models', 'chat', 'collections/a/b', 'login']) {
+    expect(parseInput(`https://huggingface.co/${page}`), page).toMatchObject({ kind: 'unsupported', what: 'link' });
+  }
+  expect(parseInput('huggingface.co/datasets')).toMatchObject({ kind: 'unsupported', what: 'dataset' });
+  expect(parseInput('huggingface.co/spaces')).toMatchObject({ kind: 'unsupported', what: 'space' });
   expect(parseInput('llama 3')).toMatchObject({ kind: 'text' });
   expect(parseInput('a/b/c')).toMatchObject({ kind: 'text' });
   expect(parseInput('../x')).toMatchObject({ kind: 'text' });

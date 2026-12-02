@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { open, testPath } from './helpers';
+import { mock, open, testPath } from './helpers';
 
 test('first run: choose, test, initialize, use', async ({ page }) => {
   await open(page, '#/', 'first-run');
@@ -52,6 +52,34 @@ test('parallel files are saved', async ({ page }) => {
   await expect(page.getByTestId('announcer')).toContainText('8 files at the same time');
 });
 
+// The page loads the settings when it opens. A choice that is made meanwhile must win.
+for (const order of ['before', 'after'] as const) {
+  test(`old settings that arrive ${order} the save ends do not undo a choice`, async ({ page }) => {
+    await open(page, '#/');
+    await expect(page.getByTestId('storage-pill')).toContainText('1.24 TB');
+    await mock(page, (world) => {
+      world.hold('GET /settings');
+      world.hold('PUT /settings');
+    });
+    await page.getByRole('link', { name: 'Settings', exact: true }).first().click();
+    await expect.poll(() => mock(page, (world) => world.held('GET /settings'))).toBe(1);
+    const eight = page.getByRole('radio', { name: '8', exact: true });
+    await eight.check();
+    await expect.poll(() => mock(page, (world) => world.held('PUT /settings'))).toBe(1);
+    const release = [
+      () => mock(page, (world) => world.release('GET /settings')),
+      () => mock(page, (world) => world.release('PUT /settings')),
+    ];
+    if (order === 'after') release.reverse();
+    for (const arrive of release) {
+      await arrive();
+      await page.waitForTimeout(200);
+      await expect(eight).toBeChecked();
+    }
+    await expect(page.getByTestId('announcer')).toContainText('8 files at the same time');
+  });
+}
+
 test('token state', async ({ page }) => {
   await open(page, '#/settings');
   await expect(page.getByText('A token is set')).toBeVisible();
@@ -91,4 +119,15 @@ test('theme follows the system and can be overridden', async ({ page }) => {
   await expect(root).toHaveAttribute('data-theme', 'dark');
   await page.getByRole('radio', { name: 'System' }).check();
   await expect(root).toHaveAttribute('data-theme', 'light');
+});
+
+test('the hint says that the allowed folder itself can be used', async ({ page }) => {
+  await open(page, '#/settings');
+  const path = page.getByLabel('Folder path');
+  await expect(page.getByText('Use one of these folders or a folder below it: /mnt, /srv/nfs')).toBeVisible();
+  // The example is an allowed folder. A name after it would suggest /mnt/models/models.
+  await expect(path).toHaveAttribute('placeholder', '/mnt');
+  await path.fill('/etc');
+  await page.getByRole('button', { name: 'Test', exact: true }).click();
+  await expect(page.getByText('Choose an allowed folder, or a folder below it.')).toBeVisible();
 });

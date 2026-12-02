@@ -103,7 +103,7 @@ test('works under a strict CSP with no outside requests', async ({ page, context
   const writes = seen.filter((item) => item.method !== 'GET');
   expect(writes.map((item) => item.path)).toEqual(['/login', '/jobs', '/jobs/j1/pause']);
   for (const item of writes) expect(item.type).toBe('application/json');
-  expect(JSON.parse(writes[1]!.body!)).toEqual({ model_id: 'org/name', revision: 'main', files: null });
+  expect(JSON.parse(writes[1]!.body!)).toEqual({ model_id: 'org/name', revision: 'main', commit: 'b'.repeat(40), files: null });
   expect(JSON.parse(writes[2]!.body!)).toEqual({});
   expect(seen.some((item) => item.path === '/model?id=org%2Fname&revision=main')).toBe(true);
 });

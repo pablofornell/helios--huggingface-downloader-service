@@ -11,8 +11,8 @@ import type {
   StorageTest,
 } from './types';
 
-/** `offline` and `bad_response` are made by the client; the rest come from the server. */
-export type ClientErrorCode = ErrorCode | 'offline' | 'bad_response' | (string & {});
+/** `offline`, `timeout` and `bad_response` are made by the client; the rest come from the server. */
+export type ClientErrorCode = ErrorCode | 'offline' | 'timeout' | 'bad_response' | (string & {});
 
 export class ApiError extends Error {
   constructor(
@@ -56,12 +56,55 @@ async function toError(response: Response): Promise<ApiError> {
   return new ApiError(code, message, response.status, retryAfterSeconds(response));
 }
 
+/** How long one request may take, in milliseconds. */
+export interface SettingsChange {
+  download_path?: string;
+  parallel_files?: number;
+}
+
+const LIMIT = {
+  normal: 15_000,
+  /** The server tests a folder. A network share can take its time. */
+  storage: 60_000,
+  /** The server asks Hugging Face, which can be slow or ask to wait. */
+  hub: 90_000,
+} as const;
+
+interface RequestOptions {
+  body?: unknown;
+  /** The caller gave up. This is an AbortError, not a failure. */
+  signal?: AbortSignal;
+  limit?: number;
+}
+
 async function request<T>(
   method: 'GET' | 'POST' | 'PUT' | 'DELETE',
   path: string,
-  body?: unknown,
-  signal?: AbortSignal,
+  options: RequestOptions = {},
 ): Promise<T> {
+  const { signal, limit = LIMIT.normal } = options;
+  const control = new AbortController();
+  let late = false;
+  const timer = setTimeout(() => {
+    late = true;
+    control.abort();
+  }, limit);
+  const giveUp = () => control.abort();
+  if (signal?.aborted) giveUp();
+  signal?.addEventListener('abort', giveUp, { once: true });
+  try {
+    // The limit also covers the body of the answer.
+    return await send<T>(method, path, options.body, control.signal);
+  } catch (cause) {
+    if (late && !signal?.aborted) throw new ApiError('timeout', 'The server took too long to answer.');
+    throw cause;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', giveUp);
+  }
+}
+
+async function send<T>(method: string, path: string, body: unknown, signal: AbortSignal): Promise<T> {
   let response: Response;
   try {
     response = await fetch(`/api${path}`, {
@@ -110,28 +153,30 @@ export interface ModelQuery {
 }
 
 export const api = {
-  login: (password: string) => request<void>('POST', '/login', { password }),
+  login: (password: string) => request<void>('POST', '/login', { body: { password } }),
   logout: () => request<void>('POST', '/logout'),
 
   models: (params: ModelQuery, signal?: AbortSignal) =>
-    request<ModelPage>('GET', `/models${query({ ...params })}`, undefined, signal),
+    request<ModelPage>('GET', `/models${query({ ...params })}`, { signal, limit: LIMIT.hub }),
   model: (id: string, revision: string | null, signal?: AbortSignal) =>
-    request<ModelDetail>('GET', `/model${query({ id, revision })}`, undefined, signal),
+    request<ModelDetail>('GET', `/model${query({ id, revision })}`, { signal, limit: LIMIT.hub }),
 
   jobs: () => request<{ jobs: Job[] }>('GET', '/jobs'),
   job: (id: string) => request<JobDetail>('GET', `/jobs/${encodeURIComponent(id)}`),
-  createJob: (model_id: string, revision: string, files: string[] | null) =>
-    request<JobDetail>('POST', '/jobs', { model_id, revision, files }),
+  /** `commit` is what the page showed. `revision` can be at another commit by now. */
+  createJob: (job: { model_id: string; revision: string; commit: string; files: string[] | null }) =>
+    request<JobDetail>('POST', '/jobs', { body: job, limit: LIMIT.hub }),
   jobAction: (id: string, action: JobAction) =>
     request<Job>('POST', `/jobs/${encodeURIComponent(id)}/${action}`),
   deleteJob: (id: string) => request<void>('DELETE', `/jobs/${encodeURIComponent(id)}`),
 
   settings: () => request<Settings>('GET', '/settings'),
-  saveSettings: (change: { download_path?: string; parallel_files?: number }) =>
-    request<Settings>('PUT', '/settings', change),
+  saveSettings: (change: SettingsChange) =>
+    request<Settings>('PUT', '/settings', { body: change, limit: LIMIT.storage }),
 
   storage: () => request<Storage>('GET', '/storage'),
-  testStorage: (path: string) => request<StorageTest>('POST', '/storage/test', { path }),
+  testStorage: (path: string) => 
+    request<StorageTest>('POST', '/storage/test', { body: { path }, limit: LIMIT.storage }),
   initializeStorage: (path: string) =>
-    request<StorageTest>('POST', '/storage/initialize', { path }),
+    request<StorageTest>('POST', '/storage/initialize', { body: { path }, limit: LIMIT.storage }),
 };

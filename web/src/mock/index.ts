@@ -104,7 +104,20 @@ export function installMock(): void {
   else if (is('waiting-stalled')) jobs = wait('storage_stalled');
   else if (is('waiting-hf')) jobs = wait('hf_rate_limited');
   else if (is('waiting-network')) jobs = wait('network_retry');
-  else if (is('complete')) jobs = [running({ progress: 0.96 }), ...library()];
+  else if (is('twice')) {
+    // The same model twice, and one more with another quantization in the same folder.
+    const orion = 'quantfield/Orion-8B-Instruct-GGUF';
+    const old = (id: string, files: ReturnType<typeof filesOf>, minutes: number) =>
+      makeJob(byId(id), files, { progress: 1, state: 'done', finished_at: ago(minutes), created_at: ago(minutes + 9) });
+    const one = filesOf(orion).filter((file) => /Q4_K_M|config/.test(file.path));
+    const two = filesOf(orion).filter((file) => /Q8_0\.gguf|config/.test(file.path) && !/mmproj/.test(file.path));
+    jobs = [old(orion, two, 10), old(orion, one, 60), old(orion, one, 90), old('fjord/rerank-fjord-m', safe('fjord/rerank-fjord-m'), 200)];
+  } else if (is('queue-waits')) {
+    jobs = [
+      makeJob(byId('tessera/any2any-omni-7b'), safe('tessera/any2any-omni-7b'), { created_at: ago(2) }),
+      running({ state: 'queued', wait_reason: 'storage_unavailable', speed_bps: 0 }),
+    ];
+  } else if (is('complete')) jobs = [running({ progress: 0.96 }), ...library()];
   else {
     const orion = 'quantfield/Orion-8B-Instruct-GGUF';
     jobs = [
@@ -136,6 +149,8 @@ export function installMock(): void {
   /* ----------------------------------------------------------- stream */
 
   const streams = new Set<MockEventSource>();
+  let streamSilent = false;
+  let opened = 0;
 
   class MockEventSource extends EventTarget {
     static readonly CONNECTING = 0;
@@ -148,6 +163,7 @@ export function installMock(): void {
 
     constructor(readonly url: string) {
       super();
+      opened += 1;
       setTimeout(() => this.#connect(), 30);
     }
 
@@ -162,11 +178,12 @@ export function installMock(): void {
       this.readyState = 1;
       streams.add(this);
       this.onopen?.();
+      if (streamSilent) return;
       this.send('snapshot', { jobs: jobs.map(withoutFiles), storage });
     }
 
     send(name: string, data: unknown): void {
-      if (this.readyState !== 1) return;
+      if (this.readyState !== 1 || streamSilent) return;
       this.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(data) }));
     }
 
@@ -225,6 +242,7 @@ export function installMock(): void {
     changed(job);
   }
   if (!frozen) setInterval(tick, STEP * 1000);
+  setInterval(() => broadcast('ping', {}), 15_000);
   if (is('lost')) {
     setTimeout(() => {
       networkDown = true;
@@ -337,6 +355,9 @@ export function installMock(): void {
       if (!model || revision === 'nope') return fail(404, 'hf_not_found', 'Repository or revision not found.');
       const found = detail(model, revision);
       if (is('no-files')) Object.assign(found, { files: [], total_size: 0 });
+      const helper = (path: string) => ({ path, size: 4e8, lfs: true });
+      if (is('helpers')) found.files = [...found.files, helper('mtp-Orion-8B-Q4_K_M.gguf'), helper('Orion-8B-LoRA.gguf')];
+      if (is('helpers-only')) found.files = [helper('mtp-Orion-8B-Q4_K_M.gguf'), helper('Orion-8B-LoRA.gguf')];
       if (is('many-files')) {
         found.files = Array.from({ length: 900 }, (_, i) => ({
           path: `data/part-${String(i % 30).padStart(2, '0')}/chunk-${String(i).padStart(4, '0')}.safetensors`,
@@ -356,7 +377,7 @@ export function installMock(): void {
       if (open) return fail(409, 'duplicate_job', 'An unfinished job exists.');
       const all = detail(model, body.revision).files;
       const wanted = body.files ? all.filter((file) => body.files.includes(file.path)) : all;
-      const job = makeJob(model, wanted, { revision: body.revision, created_at: new Date().toISOString() });
+      const job = makeJob(model, wanted, { revision: body.revision, commit: body.commit ?? detail(model, body.revision).commit, created_at: new Date().toISOString() });
       jobs.unshift(job);
       changed(job);
       return json(job, 201);
@@ -417,12 +438,15 @@ export function installMock(): void {
   }
 
   const realFetch = window.fetch.bind(window);
+  const hanging = new Set<string>();
+  /** Answers that are ready but still on their way. */
+  const held = new Map<string, (() => void)[]>();
   const SLOW = new Set(['/models', '/model', '/jobs', '/storage', '/settings']);
   window.fetch = async (input, init) => {
     const target = new URL(input instanceof Request ? input.url : String(input), location.href);
     if (!target.pathname.startsWith('/api/')) return realFetch(input, init);
     const path = target.pathname.slice(4);
-    const stuck = is('slow') && SLOW.has(path) && path !== '/settings';
+    const stuck = hanging.has(path) || is('slow') && SLOW.has(path) && path !== '/settings';
     await new Promise<void>((resolve, reject) => {
       const timer = stuck ? undefined : setTimeout(resolve, 60 + Math.random() * 90);
       init?.signal?.addEventListener('abort', () => {
@@ -431,7 +455,15 @@ export function installMock(): void {
       });
     });
     if (networkDown) throw new TypeError('Failed to fetch');
-    return route(init?.method ?? 'GET', path, target.searchParams, init?.body ? JSON.parse(String(init.body)) : {});
+    (window as never as { __mock: { requests: unknown[] } }).__mock.requests.push({
+      method: init?.method ?? 'GET',
+      path,
+      body: init?.body ? JSON.parse(String(init.body)) : null,
+    });
+    const answer = route(init?.method ?? 'GET', path, target.searchParams, init?.body ? JSON.parse(String(init.body)) : {});
+    const waiting = held.get(`${init?.method ?? 'GET'} ${path}`);
+    if (waiting) await new Promise<void>((resolve) => waiting.push(resolve));
+    return answer;
   };
   window.EventSource = MockEventSource as unknown as typeof EventSource;
 
@@ -446,6 +478,32 @@ export function installMock(): void {
         networkDown = true;
         streams.forEach((stream) => stream.drop());
       },
+      /** A frozen server: the connection stays open, but nothing comes. */
+      silence(on: boolean) {
+        streamSilent = on;
+      },
+      /** Changes a job. Without `tell` nobody hears about it, as if no stream were open. */
+      change(id: string, patch: Partial<MockJob>, tell = false) {
+        const job = jobs.find((other) => other.model_id === id)!;
+        Object.assign(job, patch);
+        if (tell) changed(job);
+      },
+      /** Requests to this path get no answer. */
+      hang(path: string) {
+        hanging.add(path);
+      },
+      /** Answers to this request ('GET /settings') are made now but arrive at `release`. */
+      hold(request: string) {
+        held.set(request, []);
+      },
+      release(request: string) {
+        held.get(request)?.forEach((arrive) => arrive());
+        held.delete(request);
+      },
+      /** How many answers are held back. */
+      held: (request: string) => held.get(request)?.length ?? 0,
+      streams: () => ({ open: streams.size, opened }),
+      requests: [] as { method: string; path: string; body: unknown }[],
     },
   });
 }

@@ -128,3 +128,26 @@ test('a missing marker file makes the download wait, and it continues when it is
   await expectInLibrary(page, MODEL);
   await expectSaved(server, model);
 });
+
+test('a frozen server is seen as offline after 40 seconds, and the page comes back with it', async ({ page, hds }) => {
+  test.setTimeout(150_000);
+  const { server, hub } = hds;
+  const call = await hds.ready();
+  hub.add(MODEL, { 'model.safetensors': BIG });
+  await signIn(page, server, '#/downloads');
+  await expect(page.getByRole('heading', { name: 'Nothing is downloading' })).toBeVisible();
+  // A quiet but healthy server: only pings arrive, for longer than the limit.
+  await page.waitForTimeout(48_000);
+  await expect(page.getByText('No connection to the server')).toBeHidden();
+
+  server.freeze();
+  const begin = Date.now();
+  await expect(page.getByText('No connection to the server')).toBeVisible({ timeout: 60_000 });
+  expect(Date.now() - begin).toBeGreaterThan(20_000);
+  server.thaw();
+  // Slow enough that the download still runs when the page is back, which can take some 15 seconds.
+  hub.speed = 80_000;
+  await call('POST', '/jobs', { model_id: MODEL });
+  await expect(page.getByText('No connection to the server')).toBeHidden({ timeout: 30_000 });
+  await expect(hero(page)).toBeVisible();
+});

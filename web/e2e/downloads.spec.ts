@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { open } from './helpers';
+import { mock, open } from './helpers';
 
 test('shows speed, progress, files and time left', async ({ page }) => {
   await open(page, '#/downloads');
@@ -126,4 +126,45 @@ test('without a stream the list still loads', async ({ page }) => {
 test('many jobs', async ({ page }) => {
   await open(page, '#/downloads', 'many');
   await expect(page.getByTestId('job-queued')).toHaveCount(36);
+});
+
+test('a queued job that waits names the cause, not its place in line', async ({ page }) => {
+  await open(page, '#/downloads', 'queue-waits');
+  const job = page.getByRole('article', { name: 'northwind/Aurora-30B-Instruct' });
+  await expect(job.getByTestId('job-state')).toHaveText('Waiting for storage');
+  await expect(page.getByText('Next in line')).toHaveCount(0);
+  await expect(page.getByRole('article', { name: 'tessera/any2any-omni-7b' }).getByTestId('job-state')).toHaveText('Number 2 in line');
+  await open(page, '#/model/northwind/Aurora-30B-Instruct', 'queue-waits');
+  await expect(page.getByRole('link', { name: /already in Downloads/ })).toContainText('Waiting for storage, 4');
+});
+
+test('the keyboard focus stays with a job after Pause, Resume and Retry', async ({ page }) => {
+  await open(page, '#/downloads');
+  const button = (action: string, model = 'northwind/Aurora-30B-Instruct') => page.getByRole('button', { name: `${action} ${model}` });
+  await button('Pause').focus();
+  await page.keyboard.press('Enter');
+  await expect(button('Resume')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(button('Pause')).toBeFocused();
+  // The queue starts the job by itself: other buttons again, in another section.
+  await mock(page, (world) => world.change('northwind/Aurora-30B-Instruct', { state: 'running' }, true));
+  await expect(page.getByTestId('job-hero')).toBeVisible();
+  await expect(button('Pause')).toBeFocused();
+  await button('Retry', 'meridian-ai/Solstice-70B').focus();
+  await page.keyboard.press('Enter');
+  await expect(button('Pause', 'meridian-ai/Solstice-70B')).toBeFocused();
+  await expect(button('Pause', 'meridian-ai/Solstice-70B')).toBeInViewport();
+  // Done: the job leaves this page.
+  await mock(page, (world) => world.change('meridian-ai/Solstice-70B', { state: 'done' }, true));
+  await expect(page.getByRole('heading', { level: 1 })).toBeFocused();
+});
+
+test('a focus that the user moved elsewhere stays there', async ({ page }) => {
+  await open(page, '#/downloads');
+  await page.getByRole('button', { name: 'Pause northwind/Aurora-30B-Instruct' }).focus();
+  const link = page.getByRole('link', { name: 'Library', exact: true }).first();
+  await link.focus();
+  await mock(page, (world) => world.change('northwind/Aurora-30B-Instruct', { state: 'paused' }, true));
+  await expect(page.getByTestId('job-paused')).toHaveCount(2);
+  await expect(link).toBeFocused();
 });

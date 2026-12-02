@@ -62,7 +62,8 @@ export async function makeServer({ port, hubBase, token, roots, home }) {
       mine.stdout.on('data', (text) => (log += text));
       mine.stderr.on('data', (text) => (log += text));
       exited = new Promise((resolve) => mine.once('exit', () => resolve(undefined)));
-      for (let i = 0; i < 100; i += 1) {
+      // A busy disk can make the first start slow.
+      for (let i = 0; i < 300; i += 1) {
         if (mine.exitCode !== null) break;
         const ok = await fetch(`${server.url}/api/health`).then((answer) => answer.ok, () => false);
         if (ok && mine.exitCode === null) return;
@@ -85,7 +86,12 @@ export async function makeServer({ port, hubBase, token, roots, home }) {
       return Date.now() - begin;
     },
 
+    /** The process stands still: connections stay open, but nothing answers. */
+    freeze: () => child?.kill('SIGSTOP'),
+    thaw: () => child?.kill('SIGCONT'),
+
     async cleanUp() {
+      server.thaw();
       await server.stop();
       // `dir` comes from mkdtemp above.
       if (!home && dir.includes('hds-real-')) await rm(dir, { recursive: true, force: true });

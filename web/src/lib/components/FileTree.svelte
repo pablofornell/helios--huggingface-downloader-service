@@ -143,7 +143,7 @@
                   <span class="ml-1 shrink-0 text-xs text-ink-3 max-sm:hidden">{S.model.filesIn(node.files.length)}</span>
                 </button>
               {:else}
-                {@const kind = fileKind(node.path)}
+                {@const kind = fileKind(node.path, node.size)}
                 {@const Icon = icons[kind]}
                 <label for="file-{node.path}" class="flex min-h-9 min-w-0 flex-1 cursor-pointer items-center gap-1.5 pr-2">
                   <Icon size={16} class="shrink-0 {tones[kind] ?? 'text-ink-3'}" aria-hidden="true" />

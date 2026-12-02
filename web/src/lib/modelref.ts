@@ -7,9 +7,17 @@ export type ParsedInput =
 const SEGMENT = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?$/;
 // First path segments on the Hub that are pages, not owners.
 const RESERVED = new Set([
-  'api', 'blog', 'collections', 'docs', 'enterprise', 'join', 'learn', 'login', 'models',
-  'new', 'organizations', 'papers', 'pricing', 'search', 'settings', 'tasks', 'posts',
+  'api', 'assistants', 'autotrain', 'billing', 'blog', 'brand', 'buckets', 'changelog', 'chat', 'code-of-conduct',
+  'collections', 'contact', 'content-policy', 'dashboard', 'datasets', 'discover', 'docs', 'enterprise', 'forgot',
+  'front', 'hardware', 'inference', 'inference-api', 'inference-endpoints', 'inference-providers', 'jobs', 'join',
+  'languages', 'learn', 'login', 'logout', 'mcp', 'metrics', 'models', 'new', 'new-dataset', 'new-space',
+  'notifications', 'oauth', 'organizations', 'papers', 'posts', 'pricing', 'privacy', 'pro', 'search', 'security',
+  'settings', 'spaces', 'storage', 'subscribe', 'support', 'tasks', 'terms-of-service', 'welcome',
 ]);
+/** Parts of a model link that come before a revision. */
+const WITH_REVISION = new Set(['blame', 'blob', 'commit', 'commits', 'raw', 'resolve', 'tree']);
+/** Other pages of a model. */
+const WITHOUT_REVISION = new Set(['discussions', 'edit', 'settings']);
 
 function decode(part: string): string {
   try {
@@ -30,21 +38,20 @@ export function parseInput(raw: string): ParsedInput {
     const parts = path.split('/').filter(Boolean).map(decode);
     if (parts[0] === 'datasets') return { kind: 'unsupported', what: 'dataset' };
     if (parts[0] === 'spaces') return { kind: 'unsupported', what: 'space' };
-    const [owner, name, view, ...rest] = parts;
-    if (!owner || RESERVED.has(owner) || !SEGMENT.test(owner)) {
+    const [owner, name] = parts;
+    if (!owner || RESERVED.has(owner.toLowerCase()) || !SEGMENT.test(owner)) {
       return { kind: 'unsupported', what: 'link' };
     }
-    if (!name) return { kind: 'unsupported', what: 'link' };
-    // Old models have no owner: huggingface.co/gpt2/tree/main
-    if (name === 'tree' || name === 'blob' || name === 'resolve') {
-      return { kind: 'model', id: owner, revision: view ?? null, explicit: true };
-    }
-    if (!SEGMENT.test(name)) return { kind: 'unsupported', what: 'link' };
-    const hasRevision = view === 'tree' || view === 'blob' || view === 'resolve' || view === 'commit';
+    // Old models have no owner: huggingface.co/gpt2, huggingface.co/gpt2/tree/main
+    const old = !name || WITH_REVISION.has(name) || WITHOUT_REVISION.has(name);
+    if (!old && !SEGMENT.test(name)) return { kind: 'unsupported', what: 'link' };
+    const [view, ...rest] = parts.slice(old ? 1 : 2);
+    // Only these revisions have slashes in a link: refs/pr/1, refs/convert/parquet
+    const revision = rest[0] === 'refs' ? rest.slice(0, 3).join('/') : rest[0];
     return {
       kind: 'model',
-      id: `${owner}/${name}`,
-      revision: hasRevision ? (rest[0] ?? null) : null,
+      id: old ? owner : `${owner}/${name}`,
+      revision: (view && WITH_REVISION.has(view) && revision) || null,
       explicit: true,
     };
   }

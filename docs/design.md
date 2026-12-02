@@ -66,15 +66,35 @@ The storage status is in the header at every width. The smallest supported width
 - **Live data** comes from `/api/events`. A 401 leads to login. If the stream fails, the app loads
   `/api/jobs` and `/api/storage` and tries again after 1 to 15 seconds. The "no connection" banner
   waits 1.5 seconds, so a short restart does not flash.
+- **Only a visible tab has a stream.** A browser allows six connections per server for all its tabs. A tab
+  closes its stream 5 seconds after it is hidden, and opens a new one when it is shown. A tab that opens in
+  the background has none. This is not an outage, so no banner shows. A hidden tab has no percentage in its
+  title, because the number would be old. A job that ended meanwhile is announced when the tab is back.
+- **A silent server is offline.** The server sends `ping` every 15 seconds. After 40 seconds without any
+  message the page shows the banner and connects again. It counts as connected at the first message.
+- **Requests have a time limit**: 15 seconds; 60 for storage tests and saving settings; 90 for everything
+  that asks Hugging Face (search, model, new download).
+- **A download sends the commit that the page shows**, so the files are exactly those on the screen.
 - **Presets** always keep config, tokenizer, code, license and README files. A GGUF preset takes all parts of one
-  quantization plus one vision projector (F16 first). Start choice: safetensors, else Q4_K_M, else
-  the smallest GGUF set, else all files.
+  quantization plus one vision projector (F16 first). The high noise and low noise files of one video model
+  are one set.
+- **Start choice** (`src/lib/files.ts`): safetensors, if they are at least half as large as all GGUF files
+  together, or, without GGUF files, as the largest other model. Else one complete GGUF set: Q4_K_M
+  (also `UD-`), then other 4 bit, then 5, 6, 3, 8, 2 and 1 bit. Draft models, MTP, LoRA, VAE, text encoders
+  and other helpers are never the start choice and are no preset beside a model; they stay in the file list.
+  If no file is clearly the model, nothing is selected and the page says so. Without GGUF and large
+  safetensors files: all files. `e2e/defaults.spec.ts` checks 44 real file lists.
 - **Space**: free space minus the reserve minus what unfinished downloads still need. Too large is a
   warning, not a block, because files that already exist are skipped. The server decides.
 - **Clicking Cancel asks first.** The question says that unfinished files are deleted and that finished
   files stay, with their folder. Remove always says that model files stay.
 - **One job per model folder.** If a running or failed job blocks a new one, the message says which case
   it is and links to that job (`#/downloads?job=ID`). The page then marks the job and moves the focus to it.
+- **The focus stays with the job.** Pause, Resume and Retry move a job to another section. The focus goes to
+  the button that took the place (`jobfocus.ts`), or to the page title when the job left the page.
+- **A choice wins over an older answer.** Settings that were requested before a save do not replace it.
+- **A job that waits says why** in its state text, not its place in line.
+- **The library counts folders**, not downloads. A file that two downloads share counts once.
 - **The event stream wins.** An answer to a click is ignored if an event about the same job came in
   between, because the event is newer.
 - **Old model names**: the Hub redirects them. The page shows the new name, which the folder also uses.
@@ -95,6 +115,8 @@ The storage status is in the header at every width. The smallest supported width
   its own server, ports (from 18700, change with `HDS_REAL_PORT`) and temporary folders. Build first:
   `pnpm build`, then `scripts/cargo-capped.sh build --release -p hds-server`. `HDS_SERVER_BIN` picks
   another binary; a debug build reads `web/dist` from the disk.
+- Playwright keeps every page visible. `e2e/visibility.ts` replaces `document.visibilityState` and sends the
+  event of the browser. `e2e-real/tabs.spec.ts` uses it with eight tabs and real connections.
 - `node e2e-real/shots.mjs OUT_DIR` takes screenshots of states that only a real server makes.
   `node e2e-real/live.mjs OUT_DIR` checks the live Hugging Face. It is a manual check, not a test.
 - `node e2e/shots.mjs OUT_DIR URL` takes screenshots of every screen at 360, 768 and 1440 px.
