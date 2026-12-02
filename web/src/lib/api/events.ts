@@ -21,6 +21,8 @@ const MAX_DELAY_MS = 15_000;
 const HIDE_AFTER_MS = 5000;
 /** The server sends a `ping` every 15 s, so this is more than two lost ones. */
 const SILENT_AFTER_MS = 40_000;
+/** A tab that is shown again has old numbers: it must not wait for the long limit. */
+const RESUME_WITHIN_MS = 5000;
 const CHECK_EVERY_MS = 2000;
 
 const visible = () => document.visibilityState !== 'hidden';
@@ -36,6 +38,7 @@ export function connectEvents(handlers: EventHandlers): () => void {
   let source: EventSource | null = null;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let hide: ReturnType<typeof setTimeout> | undefined;
+  let welcome: ReturnType<typeof setTimeout> | undefined;
   let delay = FIRST_DELAY_MS;
   let stopped = false;
   let paused = true;
@@ -44,6 +47,7 @@ export function connectEvents(handlers: EventHandlers): () => void {
 
   function close() {
     clearTimeout(retry);
+    clearTimeout(welcome);
     source?.close();
     source = null;
   }
@@ -62,6 +66,7 @@ export function connectEvents(handlers: EventHandlers): () => void {
         heardAt = Date.now();
         if (!greeted) {
           greeted = true;
+          clearTimeout(welcome);
           delay = FIRST_DELAY_MS;
           handlers.onOpen();
         }
@@ -114,6 +119,9 @@ export function connectEvents(handlers: EventHandlers): () => void {
     if (stopped || !paused) return;
     delay = FIRST_DELAY_MS;
     open();
+    welcome = setTimeout(() => {
+      if (!greeted) handlers.onLost();
+    }, RESUME_WITHIN_MS);
   }
 
   function onVisibility() {

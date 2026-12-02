@@ -78,12 +78,12 @@ sudo grep '^HDS_PASSWORD=' /etc/hds/hds.env
 
 The password has 32 letters and digits. It is written to the file only: it is not printed and it is not in the arguments of any program. If you change it, use letters and digits only (see the notes in `deploy/hds.env.example`).
 
-The installer never changes the content of an existing `/etc/hds/hds.env`. It only sets its group to the group of the service account. If the file's `HDS_ALLOWED_ROOTS` does not contain the download folder, the installer warns you. It never creates the download folder or the `.hds-root` marker.
+The installer never changes the content of an existing `/etc/hds/hds.env`. It only makes the file readable by root alone. If the file's `HDS_ALLOWED_ROOTS` does not contain the download folder, the installer warns you. It never creates the download folder or the `.hds-root` marker.
 
 Options:
 
 - `--uid N` and `--gid N` give the `hds` user and group a fixed id. Use the id that owns the folder on the NFS server. The installer stops, before it changes anything, if another account or group already has that id.
-- `--user NAME` runs the service as an existing account instead of the `hds` user. The service gets the primary group of that account, and the installer does not create `hds`. `root` is refused. The account needs write access to the download folder. The installer writes `User=` and `Group=` to `/etc/systemd/system/hds.service.d/10-user.conf`, and the env file gets that group. You cannot combine `--user` with `--uid` or `--gid`.
+- `--user NAME` runs the service as an existing account instead of the `hds` user. The service gets the primary group of that account, and the installer does not create `hds`. `root` is refused. The account needs write access to the download folder. The installer writes `User=` and `Group=` to `/etc/systemd/system/hds.service.d/10-user.conf`. You cannot combine `--user` with `--uid` or `--gid`.
 
 A later run without `--user` keeps the drop-in and prints that it does. To go back to the `hds` user, delete `/etc/systemd/system/hds.service.d/10-user.conf` and run the installer again.
 
@@ -167,6 +167,7 @@ nas.lan:/export/models  /mnt/models-share  nfs  rw,hard,nofail,_netdev,x-systemd
 - **Pause and resume.** Pausing keeps all partial files. Resuming continues the job.
 - **Cancel.** Cancelling deletes the partial files of that job, in the background. Files that were already complete stay in the model folder.
 - **Delete.** Deleting a finished, failed or cancelled job removes it from the list. Model files stay. The temporary folder of a failed job is removed.
+- **Power cut.** The last changes to the download list can be lost, usually from the last 30 seconds or so. A download that you just cancelled can start again. Model files are not affected.
 - **Storage problems.** If the folder or its marker is gone, the job waits and continues when the storage returns.
 - **Space.** If the disk is full, the file fails with `insufficient_space`.
 - **Hub limits.** If the Hub rate-limits HDS, the job waits and tries again.
@@ -227,7 +228,7 @@ This example is not tested here. Check it with `caddy validate` before you use i
 ## Security notes
 
 - Use a long `HDS_PASSWORD` of letters and digits. The installer generates a 32-character one.
-- `/etc/hds/hds.env` is readable by root and by the group of the service account only (mode 0640; the `hds` group unless you used `--user`). It holds the password and `HF_TOKEN`.
+- `/etc/hds/hds.env` is readable by root only (mode 0600). systemd reads it for the service. It holds the password and `HF_TOKEN`.
 - HDS never returns the token. The API only says whether one is set.
 - Five wrong passwords per minute from one address give `429`.
 - The session cookie is HttpOnly and SameSite=Strict. Every non-GET request needs a JSON content type, and a foreign Origin is refused.

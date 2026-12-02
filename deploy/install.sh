@@ -5,7 +5,7 @@
 #
 # The arguments, the accounts and the folder are checked before anything is changed, so a
 # wrong call changes nothing. Running it again is safe: it updates the binary and the unit,
-# keeps an existing /etc/hds/hds.env (only its group may change), and restarts the service.
+# keeps an existing /etc/hds/hds.env (it is made readable by root only), and restarts the service.
 set -euo pipefail
 
 readonly BIN_DEST=/usr/local/bin/hds-server
@@ -306,12 +306,9 @@ install -d -o root -g root -m 0755 "$ENV_DIR"
 if [[ -e $ENV_FILE ]]; then
   echo "  kept the existing $ENV_FILE"
   [[ -n $(file_value HDS_PASSWORD "$ENV_FILE") ]] || echo "warning: HDS_PASSWORD is empty or missing in $ENV_FILE" >&2
-  # The group follows the account the service runs as.
-  env_group="$(stat -c %G -- "$ENV_FILE")"
-  if [[ $env_group != "$run_group" ]]; then
-    chgrp "$run_group" "$ENV_FILE"
-    echo "  changed the group of $ENV_FILE from $env_group to $run_group"
-  fi
+  # systemd reads this file as root; the server never opens it.
+  chown root:root "$ENV_FILE"
+  chmod 0600 "$ENV_FILE"
 else
   # Random 32-character password. It is written to the file only, never printed, and it is
   # only ever used by bash builtins, so no program sees it in its arguments.
@@ -330,8 +327,8 @@ else
   done <"$env_example" >"$tmp_env"
   file_has_line "HDS_PASSWORD=$password" "$tmp_env" || die "cannot write HDS_PASSWORD"
   file_has_line "HDS_ALLOWED_ROOTS=$download_dir" "$tmp_env" || die "cannot write HDS_ALLOWED_ROOTS"
-  chown "root:$run_group" "$tmp_env"
-  chmod 0640 "$tmp_env"
+  chown root:root "$tmp_env"
+  chmod 0600 "$tmp_env"
   mv -f -- "$tmp_env" "$ENV_FILE"
   unset password
   umask "$old_umask"

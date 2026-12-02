@@ -108,11 +108,21 @@ pub async fn feed(
                             tracing::debug!(missed, "an event stream fell behind");
                             // Events still waiting may be older than the snapshot.
                             rx = queue.subscribe();
-                            let fresh = tokio::select! {
-                                biased;
-                                () = shutdown.cancelled() => return None,
-                                s = snapshot(&queue) => s,
+                            let wait = snapshot(&queue);
+                            tokio::pin!(wait);
+                            let fresh = loop {
+                                tokio::select! {
+                                    biased;
+                                    () = shutdown.cancelled() => return None,
+                                    _ = check.tick() => if !alive() {
+                                        return None;
+                                    },
+                                    s = &mut wait => break s,
+                                }
                             };
+                            if !alive() {
+                                return None;
+                            }
                             match fresh {
                                 Ok(m) => break m,
                                 Err(_) => return None,

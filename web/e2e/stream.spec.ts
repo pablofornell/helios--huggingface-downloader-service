@@ -73,6 +73,19 @@ test('an outage that was on screen does not stay on screen after hiding', async 
   await expect(page.getByTestId('job-hero')).toBeVisible();
 });
 
+test('a tab that is shown again while the server is silent soon says so', async ({ page }) => {
+  await open(page, '#/downloads');
+  await expect(page.getByTestId('job-hero')).toBeVisible();
+  await setVisible(page, false);
+  await page.clock.runFor(8000);
+  await mock(page, (world) => world.silence(true));
+  await setVisible(page, true);
+  await page.clock.runFor(4000);
+  await expect(page.getByText(lost)).toBeHidden();
+  await page.clock.runFor(1500);
+  await expect(page.getByText(lost)).toBeVisible();
+});
+
 test('a server that says nothing for 40 seconds is offline, and the page reconnects', async ({ page }) => {
   await open(page, '#/downloads');
   await expect(page.getByTestId('job-hero')).toBeVisible();
