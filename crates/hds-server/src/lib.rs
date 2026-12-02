@@ -1,4 +1,4 @@
-//! HELIOS server library: Hugging Face model downloader core.
+//! HDS server library: Hugging Face model downloader core.
 
 pub mod api;
 pub mod auth;

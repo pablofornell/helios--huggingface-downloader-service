@@ -1,5 +1,5 @@
 [package]
-name = "helios-server"
+name = "hds-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,0 +1,901 @@
+//! SQLite persistence: settings, jobs and per-file state.
+//!
+//! One connection behind a mutex. Every method locks, runs and unlocks before
+//! returning, so the lock can never be held across an `.await`. The database
+//! must live on local disk (WAL does not work over NFS).
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::Serialize;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+pub const DEFAULT_PARALLEL_FILES: u32 = 3;
+
+const KEY_DOWNLOAD_PATH: &str = "download_path";
+const KEY_PARALLEL_FILES: &str = "parallel_files";
+
+/// Each entry upgrades the schema by one `user_version`. Never edit an entry
+/// that has shipped; append a new one.
+const MIGRATIONS: &[&str] = &["
+    CREATE TABLE settings (
+        key   TEXT PRIMARY KEY NOT NULL,
+        value TEXT NOT NULL
+    ) WITHOUT ROWID;
+
+    CREATE TABLE jobs (
+        seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+        id            TEXT NOT NULL UNIQUE,
+        model_id      TEXT NOT NULL,
+        revision      TEXT NOT NULL,
+        commit_hash   TEXT NOT NULL,
+        root          TEXT NOT NULL,
+        destination   TEXT NOT NULL,
+        state         TEXT NOT NULL
+            CHECK (state IN ('queued','running','paused','done','failed','cancelled')),
+        wait_reason   TEXT
+            CHECK (wait_reason IS NULL OR wait_reason IN
+                ('storage_unavailable','storage_stalled','hf_rate_limited','network_retry')),
+        error_code    TEXT,
+        error_message TEXT,
+        created_at    TEXT NOT NULL,
+        started_at    TEXT,
+        finished_at   TEXT
+    );
+
+    -- At most one unfinished job per model and root. A failed job still counts:
+    -- it can be retried, so a second job for the same destination must not exist.
+    CREATE UNIQUE INDEX jobs_one_unfinished ON jobs (model_id, root)
+        WHERE state IN ('queued','running','paused','failed');
+
+    CREATE TABLE job_files (
+        job_id     TEXT NOT NULL REFERENCES jobs (id) ON DELETE CASCADE,
+        path       TEXT NOT NULL,
+        size       INTEGER NOT NULL CHECK (size >= 0),
+        blob_id    TEXT NOT NULL,
+        sha256     TEXT,
+        state      TEXT NOT NULL DEFAULT 'pending'
+            CHECK (state IN ('pending','downloading','verifying','done','skipped','failed')),
+        done_bytes INTEGER NOT NULL DEFAULT 0 CHECK (done_bytes >= 0),
+        error      TEXT,
+        PRIMARY KEY (job_id, path)
+    ) WITHOUT ROWID;
+    "];
+
+#[derive(Debug, thiserror::Error)]
+pub enum DbError {
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("an unfinished job for this model and root already exists")]
+    DuplicateJob,
+    #[error("database schema version {found} is newer than this build supports ({supported})")]
+    TooNew { found: u32, supported: u32 },
+}
+
+/// Declares a string-backed enum stored as TEXT and serialized in snake_case.
+macro_rules! text_enum {
+    ($(#[$meta:meta])* $name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+        pub enum $name {
+            $(
+                #[serde(rename = $text)]
+                $variant,
+            )+
+        }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $text),+ }
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = ();
+            fn from_str(s: &str) -> Result<Self, ()> {
+                match s { $($text => Ok(Self::$variant),)+ _ => Err(()) }
+            }
+        }
+
+        impl ToSql for $name {
+            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+                Ok(ToSqlOutput::from(self.as_str()))
+            }
+        }
+
+        impl FromSql for $name {
+            fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+                value.as_str()?.parse().map_err(|()| FromSqlError::InvalidType)
+            }
+        }
+    };
+}
+
+text_enum!(JobState {
+    Queued => "queued",
+    Running => "running",
+    Paused => "paused",
+    Done => "done",
+    Failed => "failed",
+    Cancelled => "cancelled",
+});
+
+impl JobState {
+    /// States that block a second job for the same model and root.
+    pub fn is_unfinished(self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Running | Self::Paused | Self::Failed
+        )
+    }
+}
+
+text_enum!(WaitReason {
+    StorageUnavailable => "storage_unavailable",
+    StorageStalled => "storage_stalled",
+    HfRateLimited => "hf_rate_limited",
+    NetworkRetry => "network_retry",
+});
+
+text_enum!(FileState {
+    Pending => "pending",
+    Downloading => "downloading",
+    Verifying => "verifying",
+    Done => "done",
+    Skipped => "skipped",
+    Failed => "failed",
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JobError {
+    pub code: String,
+    pub message: String,
+}
+
+/// A job as stored, with byte and file totals computed from its files.
+/// `speed_bps` and `eta_seconds` are live values the queue adds itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JobRow {
+    pub id: String,
+    pub model_id: String,
+    pub revision: String,
+    pub commit: String,
+    pub root: String,
+    pub destination: String,
+    pub state: JobState,
+    pub wait_reason: Option<WaitReason>,
+    pub error: Option<JobError>,
+    pub total_bytes: i64,
+    pub done_bytes: i64,
+    pub file_count: i64,
+    pub files_done: i64,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FileRow {
+    pub path: String,
+    pub size: i64,
+    pub done_bytes: i64,
+    pub state: FileState,
+    pub error: Option<String>,
+    /// Git blob sha1 from the Hub; internal, not part of the API.
+    #[serde(skip_serializing)]
+    pub blob_id: String,
+    /// Known up front for LFS files, filled in after download for the others.
+    #[serde(skip_serializing)]
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JobDetailRow {
+    #[serde(flatten)]
+    pub job: JobRow,
+    pub files: Vec<FileRow>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewFile {
+    pub path: String,
+    pub size: i64,
+    pub blob_id: String,
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewJob {
+    pub id: String,
+    pub model_id: String,
+    pub revision: String,
+    pub commit: String,
+    pub root: String,
+    pub destination: String,
+    pub files: Vec<NewFile>,
+}
+
+/// Target of a job state change.
+#[derive(Debug, Clone)]
+pub struct StateChange {
+    pub to: JobState,
+    pub wait_reason: Option<WaitReason>,
+    pub error: Option<JobError>,
+}
+
+impl StateChange {
+    pub fn to(state: JobState) -> Self {
+        Self {
+            to: state,
+            wait_reason: None,
+            error: None,
+        }
+    }
+
+    pub fn with_wait(mut self, reason: WaitReason) -> Self {
+        self.wait_reason = Some(reason);
+        self
+    }
+
+    pub fn with_error(mut self, code: impl Into<String>, message: impl Into<String>) -> Self {
+        self.error = Some(JobError {
+            code: code.into(),
+            message: message.into(),
+        });
+        self
+    }
+}
+
+/// Current time as an RFC 3339 UTC string with second precision.
+pub fn now_rfc3339() -> String {
+    let now = OffsetDateTime::now_utc();
+    now.replace_nanosecond(0)
+        .unwrap_or(now)
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
+}
+
+const JOB_SELECT: &str = "
+    SELECT j.id, j.model_id, j.revision, j.commit_hash, j.root, j.destination, j.state,
+           j.wait_reason, j.error_code, j.error_message, j.created_at, j.started_at, j.finished_at,
+           COALESCE((SELECT SUM(size) FROM job_files f WHERE f.job_id = j.id), 0),
+           COALESCE((SELECT SUM(done_bytes) FROM job_files f WHERE f.job_id = j.id), 0),
+           (SELECT COUNT(*) FROM job_files f WHERE f.job_id = j.id),
+           (SELECT COUNT(*) FROM job_files f WHERE f.job_id = j.id AND f.state IN ('done','skipped'))
+    FROM jobs j";
+
+fn job_from_row(row: &Row<'_>) -> rusqlite::Result<JobRow> {
+    let error = match (
+        row.get::<_, Option<String>>(8)?,
+        row.get::<_, Option<String>>(9)?,
+    ) {
+        (Some(code), message) => Some(JobError {
+            code,
+            message: message.unwrap_or_default(),
+        }),
+        _ => None,
+    };
+    Ok(JobRow {
+        id: row.get(0)?,
+        model_id: row.get(1)?,
+        revision: row.get(2)?,
+        commit: row.get(3)?,
+        root: row.get(4)?,
+        destination: row.get(5)?,
+        state: row.get(6)?,
+        wait_reason: row.get(7)?,
+        error,
+        created_at: row.get(10)?,
+        started_at: row.get(11)?,
+        finished_at: row.get(12)?,
+        total_bytes: row.get(13)?,
+        done_bytes: row.get(14)?,
+        file_count: row.get(15)?,
+        files_done: row.get(16)?,
+    })
+}
+
+fn file_from_row(row: &Row<'_>) -> rusqlite::Result<FileRow> {
+    Ok(FileRow {
+        path: row.get(0)?,
+        size: row.get(1)?,
+        done_bytes: row.get(2)?,
+        state: row.get(3)?,
+        error: row.get(4)?,
+        blob_id: row.get(5)?,
+        sha256: row.get(6)?,
+    })
+}
+
+fn is_unfinished_violation(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(err, Some(msg))
+            if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                && msg.contains("jobs.model_id")
+    )
+}
+
+/// Shared database handle. Clone it freely.
+#[derive(Clone)]
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Db {
+    /// Opens (creating if needed) the database and migrates it to the latest schema.
+    pub fn open(path: &Path) -> Result<Self, DbError> {
+        let mut conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        // journal_mode returns a row, so it cannot go through execute.
+        conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))?;
+        migrate(&mut conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        // A panic while holding the lock leaves SQLite itself consistent
+        // (open transactions roll back on drop), so carry on.
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn schema_version(&self) -> Result<u32, DbError> {
+        Ok(user_version(&self.lock())?)
+    }
+
+    // ---- settings ----
+
+    fn get_setting(&self, key: &str) -> Result<Option<String>, DbError> {
+        Ok(self
+            .lock()
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    fn put_setting(&self, key: &str, value: &str) -> Result<(), DbError> {
+        self.lock().execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// The configured download root; `None` until the first configuration.
+    pub fn download_path(&self) -> Result<Option<String>, DbError> {
+        self.get_setting(KEY_DOWNLOAD_PATH)
+    }
+
+    pub fn set_download_path(&self, path: &str) -> Result<(), DbError> {
+        self.put_setting(KEY_DOWNLOAD_PATH, path)
+    }
+
+    pub fn parallel_files(&self) -> Result<u32, DbError> {
+        Ok(self
+            .get_setting(KEY_PARALLEL_FILES)?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_PARALLEL_FILES))
+    }
+
+    pub fn set_parallel_files(&self, n: u32) -> Result<(), DbError> {
+        self.put_setting(KEY_PARALLEL_FILES, &n.to_string())
+    }
+
+    // ---- jobs ----
+
+    /// Inserts a queued job and all its files in one transaction.
+    /// Fails with [`DbError::DuplicateJob`] when an unfinished job exists for
+    /// the same model and root.
+    pub fn insert_job(&self, job: &NewJob) -> Result<(), DbError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO jobs (id, model_id, revision, commit_hash, root, destination, state, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7)",
+            params![
+                job.id,
+                job.model_id,
+                job.revision,
+                job.commit,
+                job.root,
+                job.destination,
+                now_rfc3339()
+            ],
+        )
+        .map_err(|e| {
+            if is_unfinished_violation(&e) {
+                DbError::DuplicateJob
+            } else {
+                DbError::Sqlite(e)
+            }
+        })?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO job_files (job_id, path, size, blob_id, sha256) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for f in &job.files {
+                stmt.execute(params![job.id, f.path, f.size, f.blob_id, f.sha256])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_job(&self, id: &str) -> Result<Option<JobRow>, DbError> {
+        Ok(self
+            .lock()
+            .query_row(&format!("{JOB_SELECT} WHERE j.id = ?1"), [id], job_from_row)
+            .optional()?)
+    }
+
+    pub fn get_job_detail(&self, id: &str) -> Result<Option<JobDetailRow>, DbError> {
+        let conn = self.lock();
+        let Some(job) = conn
+            .query_row(&format!("{JOB_SELECT} WHERE j.id = ?1"), [id], job_from_row)
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let files = files_of(&conn, id)?;
+        Ok(Some(JobDetailRow { job, files }))
+    }
+
+    pub fn job_files(&self, id: &str) -> Result<Vec<FileRow>, DbError> {
+        Ok(files_of(&self.lock(), id)?)
+    }
+
+    /// All jobs, newest first.
+    pub fn list_jobs(&self) -> Result<Vec<JobRow>, DbError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!("{JOB_SELECT} ORDER BY j.seq DESC"))?;
+        let rows = stmt.query_map([], job_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The oldest queued job.
+    pub fn next_queued(&self) -> Result<Option<JobRow>, DbError> {
+        Ok(self
+            .lock()
+            .query_row(
+                &format!("{JOB_SELECT} WHERE j.state = 'queued' ORDER BY j.seq ASC LIMIT 1"),
+                [],
+                job_from_row,
+            )
+            .optional()?)
+    }
+
+    /// The unfinished job (queued, running, paused or failed) for a model and root.
+    pub fn find_unfinished(&self, model_id: &str, root: &str) -> Result<Option<JobRow>, DbError> {
+        Ok(self
+            .lock()
+            .query_row(
+                &format!(
+                    "{JOB_SELECT} WHERE j.model_id = ?1 AND j.root = ?2
+                     AND j.state IN ('queued','running','paused','failed')"
+                ),
+                params![model_id, root],
+                job_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Moves a job to a new state only if it is currently in one of `from`
+    /// (compare-and-set, so a late worker cannot overwrite a user's cancel).
+    /// Returns whether the change was applied. `started_at` is set the first
+    /// time the job runs; `finished_at` on done/failed/cancelled and cleared
+    /// otherwise. Wait reason and error are replaced by those in `change`.
+    pub fn set_job_state(
+        &self,
+        id: &str,
+        from: &[JobState],
+        change: &StateChange,
+    ) -> Result<bool, DbError> {
+        let to = change.to;
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let current: Option<JobState> = tx
+            .query_row("SELECT state FROM jobs WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?;
+        if !current.is_some_and(|s| from.contains(&s)) {
+            return Ok(false);
+        }
+        let now = now_rfc3339();
+        tx.execute(
+            "UPDATE jobs SET state = ?2, wait_reason = ?3, error_code = ?4, error_message = ?5,
+                 started_at = CASE WHEN ?2 = 'running' AND started_at IS NULL THEN ?6 ELSE started_at END,
+                 finished_at = CASE WHEN ?2 IN ('done','failed','cancelled') THEN ?6 END
+             WHERE id = ?1",
+            params![
+                id,
+                to,
+                change.wait_reason,
+                change.error.as_ref().map(|e| &e.code),
+                change.error.as_ref().map(|e| &e.message),
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Sets only the wait reason of a job (for example while a running job waits for the Hub).
+    pub fn set_wait_reason(&self, id: &str, reason: Option<WaitReason>) -> Result<bool, DbError> {
+        let n = self.lock().execute(
+            "UPDATE jobs SET wait_reason = ?2 WHERE id = ?1",
+            params![id, reason],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn set_file_state(
+        &self,
+        job_id: &str,
+        path: &str,
+        state: FileState,
+        error: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let n = self.lock().execute(
+            "UPDATE job_files SET state = ?3, error = ?4 WHERE job_id = ?1 AND path = ?2",
+            params![job_id, path, state, error],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn set_file_done_bytes(
+        &self,
+        job_id: &str,
+        path: &str,
+        done_bytes: i64,
+    ) -> Result<bool, DbError> {
+        let n = self.lock().execute(
+            "UPDATE job_files SET done_bytes = ?3 WHERE job_id = ?1 AND path = ?2",
+            params![job_id, path, done_bytes],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn set_file_sha256(&self, job_id: &str, path: &str, sha256: &str) -> Result<bool, DbError> {
+        let n = self.lock().execute(
+            "UPDATE job_files SET sha256 = ?3 WHERE job_id = ?1 AND path = ?2",
+            params![job_id, path, sha256],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Crash recovery: every running job goes back to queued and its in-flight
+    /// files back to pending. Returns the number of jobs reset.
+    pub fn reset_running_to_queued(&self) -> Result<usize, DbError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE job_files SET state = 'pending'
+             WHERE state IN ('downloading','verifying')
+               AND job_id IN (SELECT id FROM jobs WHERE state = 'running')",
+            [],
+        )?;
+        let n = tx.execute(
+            "UPDATE jobs SET state = 'queued', wait_reason = NULL WHERE state = 'running'",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Deletes a job and (by cascade) its files. Returns whether it existed.
+    pub fn delete_job(&self, id: &str) -> Result<bool, DbError> {
+        let n = self
+            .lock()
+            .execute("DELETE FROM jobs WHERE id = ?1", [id])?;
+        Ok(n > 0)
+    }
+}
+
+fn files_of(conn: &Connection, job_id: &str) -> rusqlite::Result<Vec<FileRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT path, size, done_bytes, state, error, blob_id, sha256
+         FROM job_files WHERE job_id = ?1 ORDER BY path",
+    )?;
+    let rows = stmt.query_map([job_id], file_from_row)?;
+    rows.collect()
+}
+
+fn user_version(conn: &Connection) -> rusqlite::Result<u32> {
+    conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+}
+
+fn migrate(conn: &mut Connection) -> Result<(), DbError> {
+    let supported = MIGRATIONS.len() as u32;
+    let found = user_version(conn)?;
+    if found > supported {
+        return Err(DbError::TooNew { found, supported });
+    }
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(found as usize) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", i as u32 + 1)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_temp() -> (tempfile::TempDir, Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("hds.db")).unwrap();
+        (dir, db)
+    }
+
+    fn file(path: &str, size: i64) -> NewFile {
+        NewFile {
+            path: path.to_owned(),
+            size,
+            blob_id: "a".repeat(40),
+            sha256: None,
+        }
+    }
+
+    fn job(id: &str, model: &str, root: &str) -> NewJob {
+        NewJob {
+            id: id.to_owned(),
+            model_id: model.to_owned(),
+            revision: "main".to_owned(),
+            commit: "b".repeat(40),
+            root: root.to_owned(),
+            destination: format!("{root}/{model}"),
+            files: vec![file("a.bin", 10), file("sub/b.bin", 30)],
+        }
+    }
+
+    #[test]
+    fn timestamp_shape() {
+        let t = now_rfc3339();
+        assert_eq!(t.len(), "2026-01-01T00:00:00Z".len(), "{t}");
+        assert!(t.ends_with('Z'));
+    }
+
+    #[test]
+    fn settings_persist_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hds.db");
+        {
+            let db = Db::open(&path).unwrap();
+            assert_eq!(db.download_path().unwrap(), None);
+            assert_eq!(db.parallel_files().unwrap(), DEFAULT_PARALLEL_FILES);
+            db.set_download_path("/mnt/models").unwrap();
+            db.set_download_path("/mnt/models2").unwrap();
+            db.set_parallel_files(5).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.download_path().unwrap().as_deref(), Some("/mnt/models2"));
+        assert_eq!(db.parallel_files().unwrap(), 5);
+    }
+
+    #[test]
+    fn migration_is_idempotent_and_keeps_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hds.db");
+        {
+            let db = Db::open(&path).unwrap();
+            assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as u32);
+            db.insert_job(&job("j1", "o/m", "/mnt")).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as u32);
+        assert!(db.get_job("j1").unwrap().is_some());
+    }
+
+    #[test]
+    fn wal_and_foreign_keys_are_on() {
+        let (_dir, db) = open_temp();
+        let conn = db.lock();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        let fk: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        assert_eq!(fk, 1);
+        let orphan = conn.execute(
+            "INSERT INTO job_files (job_id, path, size, blob_id) VALUES ('nope','x',1,'y')",
+            [],
+        );
+        assert!(orphan.is_err());
+    }
+
+    #[test]
+    fn newer_schema_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hds.db");
+        Db::open(&path).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", 99)
+            .unwrap();
+        assert!(matches!(
+            Db::open(&path),
+            Err(DbError::TooNew { found: 99, .. })
+        ));
+    }
+
+    #[test]
+    fn unfinished_job_is_unique_per_model_and_root() {
+        let (_dir, db) = open_temp();
+        db.insert_job(&job("j1", "o/m", "/mnt/a")).unwrap();
+        assert!(matches!(
+            db.insert_job(&job("j2", "o/m", "/mnt/a")),
+            Err(DbError::DuplicateJob)
+        ));
+        // The failed insert must leave nothing behind, not even files.
+        assert!(db.get_job("j2").unwrap().is_none());
+        // Other root or other model is fine.
+        db.insert_job(&job("j3", "o/m", "/mnt/b")).unwrap();
+        db.insert_job(&job("j4", "o/other", "/mnt/a")).unwrap();
+        assert_eq!(
+            db.find_unfinished("o/m", "/mnt/a").unwrap().unwrap().id,
+            "j1"
+        );
+
+        // Paused and failed still block; done and cancelled free the slot.
+        let all = [
+            JobState::Queued,
+            JobState::Running,
+            JobState::Paused,
+            JobState::Failed,
+        ];
+        db.set_job_state("j1", &all, &StateChange::to(JobState::Paused))
+            .unwrap();
+        assert!(db.insert_job(&job("j5", "o/m", "/mnt/a")).is_err());
+        db.set_job_state(
+            "j1",
+            &all,
+            &StateChange::to(JobState::Failed).with_error("network", "boom"),
+        )
+        .unwrap();
+        assert!(db.insert_job(&job("j5", "o/m", "/mnt/a")).is_err());
+        db.set_job_state("j1", &all, &StateChange::to(JobState::Cancelled))
+            .unwrap();
+        db.insert_job(&job("j5", "o/m", "/mnt/a")).unwrap();
+        db.set_job_state("j5", &all, &StateChange::to(JobState::Running))
+            .unwrap();
+        db.set_job_state("j5", &all, &StateChange::to(JobState::Done))
+            .unwrap();
+        db.insert_job(&job("j6", "o/m", "/mnt/a")).unwrap();
+    }
+
+    #[test]
+    fn job_shape_totals_and_ordering() {
+        let (_dir, db) = open_temp();
+        db.insert_job(&job("j1", "o/one", "/mnt")).unwrap();
+        db.insert_job(&job("j2", "o/two", "/mnt")).unwrap();
+
+        let j = db.get_job("j1").unwrap().unwrap();
+        assert_eq!(j.state, JobState::Queued);
+        assert_eq!(
+            (j.total_bytes, j.done_bytes, j.file_count, j.files_done),
+            (40, 0, 2, 0)
+        );
+        assert_eq!(j.destination, "/mnt/o/one");
+        assert!(j.started_at.is_none() && j.finished_at.is_none() && j.error.is_none());
+
+        db.set_file_state("j1", "a.bin", FileState::Done, None)
+            .unwrap();
+        db.set_file_done_bytes("j1", "a.bin", 10).unwrap();
+        db.set_file_done_bytes("j1", "sub/b.bin", 5).unwrap();
+        db.set_file_sha256("j1", "a.bin", "ff").unwrap();
+        let j = db.get_job("j1").unwrap().unwrap();
+        assert_eq!((j.done_bytes, j.files_done), (15, 1));
+
+        let detail = db.get_job_detail("j1").unwrap().unwrap();
+        assert_eq!(detail.files.len(), 2);
+        assert_eq!(detail.files[0].sha256.as_deref(), Some("ff"));
+        let json = serde_json::to_value(&detail).unwrap();
+        assert_eq!(json["commit"], "b".repeat(40));
+        assert_eq!(json["files"][0]["state"], "done");
+        assert!(json["files"][0].get("blob_id").is_none());
+        assert!(json["files"][0].get("sha256").is_none());
+
+        let ids: Vec<_> = db.list_jobs().unwrap().into_iter().map(|j| j.id).collect();
+        assert_eq!(ids, ["j2", "j1"]);
+        assert_eq!(db.next_queued().unwrap().unwrap().id, "j1");
+        assert!(db.get_job("missing").unwrap().is_none());
+        assert!(db.get_job_detail("missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn state_changes_are_compare_and_set_with_timestamps() {
+        let (_dir, db) = open_temp();
+        db.insert_job(&job("j1", "o/m", "/mnt")).unwrap();
+
+        let run = StateChange::to(JobState::Running).with_wait(WaitReason::NetworkRetry);
+        assert!(!db.set_job_state("j1", &[JobState::Paused], &run).unwrap());
+        assert!(!db.set_job_state("nope", &[JobState::Queued], &run).unwrap());
+        assert!(db.set_job_state("j1", &[JobState::Queued], &run).unwrap());
+        let j = db.get_job("j1").unwrap().unwrap();
+        assert_eq!(j.wait_reason, Some(WaitReason::NetworkRetry));
+        let started = j.started_at.clone().unwrap();
+        assert!(j.finished_at.is_none());
+
+        db.set_wait_reason("j1", None).unwrap();
+        assert!(db.get_job("j1").unwrap().unwrap().wait_reason.is_none());
+
+        let fail = StateChange::to(JobState::Failed).with_error("hash_mismatch", "bad");
+        assert!(db.set_job_state("j1", &[JobState::Running], &fail).unwrap());
+        let j = db.get_job("j1").unwrap().unwrap();
+        assert_eq!(j.error.unwrap().code, "hash_mismatch");
+        assert!(j.finished_at.is_some());
+
+        // Retry: back to queued clears error and finish time, keeps started_at.
+        assert!(
+            db.set_job_state(
+                "j1",
+                &[JobState::Failed],
+                &StateChange::to(JobState::Queued)
+            )
+            .unwrap()
+        );
+        let j = db.get_job("j1").unwrap().unwrap();
+        assert!(j.error.is_none() && j.finished_at.is_none());
+        assert_eq!(j.started_at.unwrap(), started);
+    }
+
+    #[test]
+    fn reset_running_recovers_after_crash() {
+        let (_dir, db) = open_temp();
+        db.insert_job(&job("run", "o/a", "/mnt")).unwrap();
+        db.insert_job(&job("wait", "o/b", "/mnt")).unwrap();
+        db.insert_job(&job("pause", "o/c", "/mnt")).unwrap();
+        let any = [JobState::Queued];
+        db.set_job_state(
+            "run",
+            &any,
+            &StateChange::to(JobState::Running).with_wait(WaitReason::StorageStalled),
+        )
+        .unwrap();
+        db.set_job_state("pause", &any, &StateChange::to(JobState::Paused))
+            .unwrap();
+        db.set_file_state("run", "a.bin", FileState::Downloading, None)
+            .unwrap();
+        db.set_file_state("run", "sub/b.bin", FileState::Done, None)
+            .unwrap();
+
+        assert_eq!(db.reset_running_to_queued().unwrap(), 1);
+        let j = db.get_job("run").unwrap().unwrap();
+        assert_eq!(j.state, JobState::Queued);
+        assert!(j.wait_reason.is_none());
+        let files = db.job_files("run").unwrap();
+        assert_eq!(files[0].state, FileState::Pending);
+        assert_eq!(files[1].state, FileState::Done);
+        assert_eq!(
+            db.get_job("pause").unwrap().unwrap().state,
+            JobState::Paused
+        );
+        // Oldest queued first.
+        assert_eq!(db.next_queued().unwrap().unwrap().id, "run");
+    }
+
+    #[test]
+    fn delete_cascades_to_files() {
+        let (_dir, db) = open_temp();
+        db.insert_job(&job("j1", "o/m", "/mnt")).unwrap();
+        assert!(db.delete_job("j1").unwrap());
+        assert!(!db.delete_job("j1").unwrap());
+        assert!(db.job_files("j1").unwrap().is_empty());
+        let n: i64 = db
+            .lock()
+            .query_row("SELECT COUNT(*) FROM job_files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+}

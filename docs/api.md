@@ -1,8 +1,8 @@
-# HELIOS API contract
+# HDS API contract
 
 JSON uses snake_case. Times are RFC 3339 UTC strings. Sizes are bytes (integers below 2^53).
 Except `POST /api/login` and `GET /api/health`, every `/api/*` route needs the session cookie
-(`helios_session`, HttpOnly, SameSite=Strict), else `401 unauthorized`.
+(`hds_session`, HttpOnly, SameSite=Strict), else `401 unauthorized`.
 
 Every non-GET request needs `Content-Type: application/json` (send `{}` when there is no body),
 else `415 unsupported_media_type`. A foreign `Origin` (host:port differs from `Host`) or a
