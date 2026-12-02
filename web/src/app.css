@@ -1,6 +1,495 @@
 @import 'tailwindcss';
 
+/* Fonts: only the subsets we need, self-hosted. */
+@font-face {
+  font-family: 'Source Sans 3 Variable';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 200 900;
+  src: url('@fontsource-variable/source-sans-3/files/source-sans-3-latin-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Source Sans 3 Variable';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 200 900;
+  src: url('@fontsource-variable/source-sans-3/files/source-sans-3-latin-ext-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0100-02BA, U+1E00-1E9F, U+20A0-20AB, U+2C60-2C7F;
+}
+@font-face {
+  font-family: 'IBM Plex Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400;
+  src: url('@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-400-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'IBM Plex Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 500 600;
+  src: url('@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-500-normal.woff2') format('woff2');
+}
+
+@custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
+
+/* ---------------------------------------------------------------- tokens */
+:root {
+  color-scheme: light;
+  --bg: #ffffff;
+  --sunk: #f7f8fa;
+  --surface: #ffffff;
+  --raised: #f1f3f6;
+  --line: #e3e7ed;
+  --line-strong: #c6cdd8;
+  --control: #868fa0;
+  --ink: #10151f;
+  --ink-2: #434c5c;
+  --ink-3: #5f6979;
+
+  --sun: #ffbe1a;
+  --sun-hover: #f7b000;
+  --sun-strong: #d07300;
+  --sun-ink: #8a4f00;
+  --sun-soft: #fff6de;
+  --sun-line: #f1d48a;
+  --on-sun: #1f1500;
+
+  --ok: #14784a;
+  --ok-soft: #e8f6ee;
+  --danger: #b42318;
+  --danger-soft: #fef1ef;
+  --danger-line: #f3c4be;
+  --info: #1c5ccc;
+  --info-soft: #edf3ff;
+  --info-line: #c5d8fb;
+
+  --tag-text: #2563c9;
+  --tag-vision: #7a3fd0;
+  --tag-audio: #0c7a72;
+  --tag-multi: #b4306f;
+  --tag-other: #5f6979;
+
+  --shadow-card: 0 1px 2px rgb(16 21 31 / 0.04);
+  --shadow-pop: 0 4px 12px rgb(16 21 31 / 0.08), 0 24px 56px -12px rgb(16 21 31 / 0.24);
+  --scrim: rgb(16 21 31 / 0.42);
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #0b0f17;
+  --sunk: #0e131d;
+  --surface: #121824;
+  --raised: #1a2231;
+  --line: #222b3b;
+  --line-strong: #37435a;
+  --control: #69758c;
+  --ink: #eef1f6;
+  --ink-2: #b7c0cf;
+  --ink-3: #8f9bb0;
+
+  --sun: #ffc22e;
+  --sun-hover: #ffcf57;
+  --sun-strong: #ffab1f;
+  --sun-ink: #ffcd5e;
+  --sun-soft: #271f0f;
+  --sun-line: #574318;
+  --on-sun: #1f1500;
+
+  --ok: #54cb93;
+  --ok-soft: #0f271c;
+  --danger: #ff9184;
+  --danger-soft: #2c1615;
+  --danger-line: #5d2a27;
+  --info: #86b4ff;
+  --info-soft: #132037;
+  --info-line: #28436f;
+
+  --tag-text: #82b1ff;
+  --tag-vision: #c09bff;
+  --tag-audio: #4fd0c3;
+  --tag-multi: #ff8fc0;
+  --tag-other: #8f9bb0;
+
+  --shadow-card: none;
+  --shadow-pop: 0 4px 12px rgb(0 0 0 / 0.4), 0 24px 56px -12px rgb(0 0 0 / 0.7);
+  --scrim: rgb(3 5 9 / 0.66);
+}
+
+@theme inline {
+  --color-*: initial;
+  --color-transparent: transparent;
+  --color-current: currentColor;
+  --color-bg: var(--bg);
+  --color-sunk: var(--sunk);
+  --color-surface: var(--surface);
+  --color-raised: var(--raised);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-control: var(--control);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);
+  --color-sun: var(--sun);
+  --color-sun-hover: var(--sun-hover);
+  --color-sun-strong: var(--sun-strong);
+  --color-sun-ink: var(--sun-ink);
+  --color-sun-soft: var(--sun-soft);
+  --color-sun-line: var(--sun-line);
+  --color-on-sun: var(--on-sun);
+  --color-ok: var(--ok);
+  --color-ok-soft: var(--ok-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-danger-line: var(--danger-line);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
+  --color-info-line: var(--info-line);
+  --color-tag-text: var(--tag-text);
+  --color-tag-vision: var(--tag-vision);
+  --color-tag-audio: var(--tag-audio);
+  --color-tag-multi: var(--tag-multi);
+  --color-tag-other: var(--tag-other);
+
+  --shadow-card: var(--shadow-card);
+  --shadow-pop: var(--shadow-pop);
+}
+
 @theme {
   --font-sans: 'Source Sans 3 Variable', ui-sans-serif, system-ui, sans-serif;
-  --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
+  --font-mono: 'IBM Plex Mono', ui-monospace, 'SFMono-Regular', monospace;
+  --text-2xs: 0.75rem;
+  --text-2xs--line-height: 1rem;
+  --text-xs: 0.8125rem;
+  --text-xs--line-height: 1.125rem;
+  --text-sm: 0.9rem;
+  --text-sm--line-height: 1.3rem;
+  --text-base: 1rem;
+  --text-base--line-height: 1.5rem;
+  --breakpoint-xs: 26rem;
+  --radius-ctl: 0.5rem;
+  --radius-card: 0.75rem;
+}
+
+/* ------------------------------------------------------------------ base */
+@layer base {
+  html {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    -webkit-text-size-adjust: 100%;
+    scrollbar-gutter: stable;
+    /* Keeps focused items out from under the sticky header and bars. */
+    scroll-padding-block: 5rem 9rem;
+  }
+  body {
+    min-width: 20rem;
+    min-height: 100dvh;
+  }
+  *,
+  ::before,
+  ::after {
+    border-color: var(--line);
+  }
+  button,
+  [role='button'],
+  summary,
+  label:has(input) {
+    cursor: pointer;
+  }
+  button:disabled,
+  label:has(input:disabled) {
+    cursor: not-allowed;
+  }
+  :focus-visible {
+    outline: 2px solid var(--focus, var(--sun-strong));
+    outline-offset: 2px;
+  }
+  h1:focus,
+  main:focus {
+    outline: none;
+  }
+  ::selection {
+    background: color-mix(in oklab, var(--sun) 45%, transparent);
+  }
+  ::placeholder {
+    color: var(--ink-3);
+    opacity: 1;
+  }
+  input[type='checkbox'],
+  input[type='radio'] {
+    accent-color: var(--sun-strong);
+  }
+}
+
+/* ------------------------------------------------------------ components */
+@layer components {
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.45rem;
+    min-height: 2.25rem;
+    padding: 0.3rem 0.85rem;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-ctl);
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 0.9375rem;
+    line-height: 1.25rem;
+    font-weight: 600;
+    white-space: nowrap;
+    transition:
+      background-color 120ms,
+      border-color 120ms,
+      color 120ms;
+  }
+  .btn:hover:not(:disabled) {
+    background: var(--raised);
+  }
+  .btn:active:not(:disabled) {
+    transform: translateY(0.5px);
+  }
+  .btn:disabled {
+    opacity: 0.55;
+  }
+  .btn-sm {
+    min-height: 2rem;
+    padding: 0.2rem 0.65rem;
+    font-size: 0.875rem;
+  }
+  .btn-lg {
+    min-height: 2.75rem;
+    padding: 0.5rem 1.25rem;
+    font-size: 1rem;
+  }
+  .btn-primary {
+    background: var(--sun);
+    border-color: color-mix(in oklab, var(--sun) 72%, #7a4300);
+    color: var(--on-sun);
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: var(--sun-hover);
+  }
+  .btn-danger {
+    color: var(--danger);
+    border-color: var(--danger-line);
+  }
+  .btn-danger:hover:not(:disabled) {
+    background: var(--danger-soft);
+  }
+  .btn-solid-danger {
+    background: #b42318;
+    border-color: #b42318;
+    color: #fff;
+  }
+  .btn-solid-danger:hover:not(:disabled) {
+    background: #97190f;
+  }
+  .btn-ghost {
+    border-color: transparent;
+    background: transparent;
+    color: var(--ink-2);
+  }
+  .btn-icon {
+    width: 2.25rem;
+    padding: 0;
+    flex-shrink: 0;
+  }
+  .btn-icon.btn-sm {
+    width: 2rem;
+  }
+
+  .card {
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+  }
+
+  .input {
+    width: 100%;
+    min-height: 2.5rem;
+    padding: 0.4rem 0.75rem;
+    border: 1px solid var(--control);
+    border-radius: var(--radius-ctl);
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 1rem;
+    line-height: 1.5rem;
+  }
+  .input:focus-visible {
+    outline-offset: -1px;
+  }
+  .input:disabled {
+    opacity: 0.6;
+  }
+  .input[aria-invalid='true'] {
+    border-color: var(--danger);
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    max-width: 100%;
+    min-height: 1.625rem;
+    padding: 0 0.55rem;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--ink-2);
+    font-size: 0.84rem;
+    line-height: 1.1rem;
+    white-space: nowrap;
+  }
+  button.chip,
+  label.chip {
+    min-height: 1.875rem;
+    padding-inline: 0.7rem;
+    transition:
+      background-color 120ms,
+      border-color 120ms;
+  }
+  button.chip:hover,
+  label.chip:hover {
+    border-color: var(--line-strong);
+    background: var(--raised);
+  }
+  .chip[aria-pressed='true'],
+  .chip:has(input:checked) {
+    border-color: var(--sun-strong);
+    background: var(--sun-soft);
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  /* Radio or checkbox that stays keyboard reachable while its label is the visible control. */
+  .proxy-input {
+    position: absolute;
+    opacity: 0;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    cursor: inherit;
+  }
+  label:has(.proxy-input) {
+    position: relative;
+  }
+  label:has(.proxy-input:focus-visible) {
+    outline: 2px solid var(--sun-strong);
+    outline-offset: 2px;
+  }
+
+  .link {
+    color: var(--ink);
+    font-weight: 600;
+    text-decoration: underline;
+    text-decoration-color: var(--sun-strong);
+    text-decoration-thickness: 2px;
+    text-underline-offset: 3px;
+    border-radius: 2px;
+  }
+  .link:hover {
+    color: var(--sun-ink);
+  }
+
+  .eyebrow {
+    color: var(--ink-3);
+    font-size: 0.8125rem;
+    font-weight: 600;
+    line-height: 1.125rem;
+  }
+
+  .skeleton {
+    border-radius: 0.375rem;
+    background: linear-gradient(90deg, var(--raised) 25%, var(--line) 45%, var(--raised) 65%);
+    background-size: 300% 100%;
+    animation: shimmer 1.6s linear infinite;
+  }
+
+  .page {
+    width: 100%;
+    max-width: 80rem;
+    margin-inline: auto;
+    padding-inline: 1rem;
+  }
+  @media (width >= 48rem) {
+    .page {
+      padding-inline: 1.5rem;
+    }
+  }
+
+  dialog.modal {
+    margin: auto;
+    padding: 0;
+    width: min(32rem, calc(100vw - 2rem));
+    max-height: calc(100dvh - 2rem);
+    border: 1px solid var(--line);
+    border-radius: 1rem;
+    background: var(--surface);
+    color: var(--ink);
+    box-shadow: var(--shadow-pop);
+  }
+  dialog.modal::backdrop {
+    background: var(--scrim);
+  }
+  dialog.modal[open] {
+    animation: rise 160ms ease-out;
+  }
+}
+
+@layer utilities {
+  .nums {
+    font-variant-numeric: tabular-nums;
+  }
+  .pb-safe {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+}
+
+@keyframes shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+@keyframes turn {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0s !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Windows high contrast: keep state visible without our colors. */
+@media (forced-colors: active) {
+  .chip[aria-pressed='true'],
+  .chip:has(input:checked) {
+    outline: 2px solid Highlight;
+  }
 }

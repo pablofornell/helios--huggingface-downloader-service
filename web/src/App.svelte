@@ -1,3 +1,122 @@
-<main class="min-h-screen bg-white p-6 font-sans text-neutral-900">
-  <h1 class="text-2xl font-semibold">HELIOS</h1>
-</main>
+<script lang="ts">
+  import { onMount, untrack } from 'svelte';
+  import Banners from './lib/components/Banners.svelte';
+  import ConfirmDialog from './lib/components/ConfirmDialog.svelte';
+  import EmptyState from './lib/components/EmptyState.svelte';
+  import Header from './lib/components/Header.svelte';
+  import Logo from './lib/components/Logo.svelte';
+  import Palette from './lib/components/Palette.svelte';
+  import Toasts from './lib/components/Toasts.svelte';
+  import { percent } from './lib/format';
+  import { confirm } from './lib/state/confirm.svelte';
+  import { live } from './lib/state/live.svelte';
+  import { router } from './lib/state/router.svelte';
+  import { session } from './lib/state/session.svelte';
+  import { toasts } from './lib/state/toasts.svelte';
+  import { S } from './lib/strings';
+  import Discover from './pages/Discover.svelte';
+  import Downloads from './pages/Downloads.svelte';
+  import Library from './pages/Library.svelte';
+  import Login from './pages/Login.svelte';
+  import Model from './pages/Model.svelte';
+  import NotFound from './pages/NotFound.svelte';
+  import Settings from './pages/Settings.svelte';
+
+  let palette = $state(false);
+  const route = $derived(router.route);
+
+  onMount(() => {
+    void session.start();
+  });
+
+  // Keep knocking while the server is away.
+  $effect(() => {
+    if (session.phase !== 'unreachable') return;
+    const timer = setInterval(() => void session.start(), 4000);
+    return () => clearInterval(timer);
+  });
+
+  $effect(() => {
+    if (session.phase === 'signed_in') return;
+    untrack(() => {
+      palette = false;
+      confirm.answer(false);
+    });
+  });
+
+  const pageName = $derived.by(() => {
+    if (session.phase === 'signed_out') return S.login.pageTitle;
+    switch (route.name) {
+      case 'model':
+        return route.id;
+      case 'not_found':
+        return S.notFound.title;
+      default:
+        return S.nav[route.name];
+    }
+  });
+  // The tab shows the progress, so a background download stays in view.
+  const first = $derived(live.running[0]);
+  const progress = $derived(first ? `${percent(first.done_bytes, first.total_bytes)}% · ` : '');
+
+  function onkeydown(event: KeyboardEvent) {
+    if (event.key.toLowerCase() !== 'k' || !(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return;
+    if (session.phase !== 'signed_in') return;
+    event.preventDefault();
+    if (!confirm.request) palette = !palette;
+  }
+</script>
+
+<svelte:head><title>{progress}{S.app.titleOf(pageName)}</title></svelte:head>
+<svelte:window {onkeydown} />
+
+{#if session.phase === 'checking'}
+  <div class="flex min-h-dvh flex-col items-center justify-center gap-4" role="status">
+    <span class="animate-pulse"><Logo size={56} /></span>
+    <span class="text-ink-3">{S.app.checking}</span>
+  </div>
+{:else if session.phase === 'unreachable'}
+  <main class="flex min-h-dvh items-center justify-center" role="alert">
+    <EmptyState tone="error" title={S.app.unreachableTitle} text={S.app.unreachableText}>
+      <button type="button" class="btn btn-primary" onclick={() => session.start()}>{S.app.retryNow}</button>
+    </EmptyState>
+  </main>
+{:else if session.phase === 'signed_out'}
+  <Login />
+{:else}
+  <a href="#main" class="skip btn btn-primary" onclick={(event) => { event.preventDefault(); document.getElementById('main')?.focus(); }}>{S.app.skip}</a>
+  <Header onpalette={() => (palette = true)} />
+  <main id="main" tabindex="-1" class="pb-15 md:pb-0">
+    <Banners />
+    {#if route.name === 'discover'}
+      <Discover />
+    {:else if route.name === 'model'}
+      <Model id={route.id} revision={route.params.get('revision') ?? 'main'} />
+    {:else if route.name === 'downloads'}
+      <Downloads />
+    {:else if route.name === 'library'}
+      <Library />
+    {:else if route.name === 'settings'}
+      <Settings />
+    {:else}
+      <NotFound />
+    {/if}
+  </main>
+  {#if palette}<Palette onclose={() => (palette = false)} />{/if}
+{/if}
+
+<ConfirmDialog />
+<Toasts />
+<div class="sr-only" aria-live="polite" aria-atomic="true" data-testid="announcer">{toasts.announcement}</div>
+
+<style>
+  .skip {
+    position: fixed;
+    top: 0.75rem;
+    left: 0.75rem;
+    z-index: 60;
+  }
+  .skip:not(:focus) {
+    transform: translateY(-200%);
+  }
+</style>
