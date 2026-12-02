@@ -7,7 +7,7 @@ HDS runs one download job at a time, oldest first. It checks every file it downl
 ## Requirements
 
 - Linux with systemd, for the service install (`deploy/install.sh`). The server itself is a single program and runs elsewhere too.
-- Rust 1.85 or newer (the code uses Rust edition 2024).
+- Rust 1.89 or newer to build the server, and Rust 1.92 or newer to build the desktop app. These are the minimums that the dependencies need on Linux. The code uses Rust edition 2024.
 - Node.js and pnpm, to build the web interface.
 - The download folder on a network share (NFS) or on a local disk.
 - For the desktop app: the system WebView libraries that Tauri needs.
@@ -53,7 +53,7 @@ Then open http://127.0.0.1:8750 in your browser. Stop the server with Ctrl+C.
 Use this on the machine that runs HDS all the time.
 
 1. Mount the download share. Use a hard mount (see [NFS notes](#nfs-notes)).
-2. Create the download folder on the share. The installer does not create it.
+2. Create the download folder on the share. The installer does not create it. It cannot be at or below `/home`, `/root`, `/tmp`, `/var/tmp`, `/run/user`, `/usr`, `/etc` or `/boot`: the service unit hides or protects those folders, so HDS could not use them. The installer resolves symbolic links first and refuses such a folder before it changes anything. Use a folder on a share (for example under `/mnt`) or another disk path such as `/srv`.
 3. Build the server (see [Build](#build)).
 4. From the repository root, run the installer with two absolute paths: the binary and the download folder.
 
@@ -63,7 +63,8 @@ sudo bash deploy/install.sh "$PWD/target/release/hds-server" /mnt/models-share/m
 
 The installer:
 
-- creates the `hds` system user and group, if they are missing;
+- checks the arguments, the user and group ids and the download folder first, so a wrong call changes nothing;
+- creates the `hds` system user and group, if they are missing (not with `--user`, see below);
 - copies the binary to `/usr/local/bin/hds-server`;
 - creates `/etc/hds/hds.env` with a random `HDS_PASSWORD` (see below);
 - installs `/etc/systemd/system/hds.service`;
@@ -75,22 +76,36 @@ To read the generated password:
 sudo grep '^HDS_PASSWORD=' /etc/hds/hds.env
 ```
 
-The installer never overwrites an existing `/etc/hds/hds.env`. It never creates the download folder or the `.hds-root` marker.
+The password has 32 letters and digits. It is written to the file only: it is not printed and it is not in the arguments of any program. If you change it, use letters and digits only (see the notes in `deploy/hds.env.example`).
+
+The installer never changes the content of an existing `/etc/hds/hds.env`. It only sets its group to the group of the service account. If the file's `HDS_ALLOWED_ROOTS` does not contain the download folder, the installer warns you. It never creates the download folder or the `.hds-root` marker.
 
 Options:
 
-- `--uid N` and `--gid N` give the `hds` user and group a fixed id. Use the id that owns the folder on the NFS server.
+- `--uid N` and `--gid N` give the `hds` user and group a fixed id. Use the id that owns the folder on the NFS server. The installer stops, before it changes anything, if another account or group already has that id.
+- `--user NAME` runs the service as an existing account instead of the `hds` user. The service gets the primary group of that account, and the installer does not create `hds`. `root` is refused. The account needs write access to the download folder. The installer writes `User=` and `Group=` to `/etc/systemd/system/hds.service.d/10-user.conf`, and the env file gets that group. You cannot combine `--user` with `--uid` or `--gid`.
+
+A later run without `--user` keeps the drop-in and prints that it does. To go back to the `hds` user, delete `/etc/systemd/system/hds.service.d/10-user.conf` and run the installer again.
 
 The paths must be absolute. They may only contain letters, digits, `.`, `_`, `/` and `-`.
 
+### Reach HDS from other computers
+
+By default HDS listens on `127.0.0.1:8750`, which is this machine only. The installer says so at the end. A browser or the desktop app on another computer cannot connect until you change it:
+
+1. Set `HDS_BIND=0.0.0.0:8750` in `/etc/hds/hds.env`.
+2. Run `sudo systemctl restart hds`.
+
+This is plain HTTP, so do it on a trusted network only. For anything else keep the default and put an HTTPS reverse proxy in front (see [HTTPS](#https)).
+
 ## Configuration
 
-Settings are read from `/etc/hds/hds.env` when the service starts. Restart the service after a change: `sudo systemctl restart hds`. The file `deploy/hds.env.example` lists every setting.
+Settings are read from `/etc/hds/hds.env` when the service starts. Restart the service after a change: `sudo systemctl restart hds`. The file `deploy/hds.env.example` lists every setting. systemd reads the file, so write values without quotes, and see the notes at the top of the example for its rules.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `HDS_PASSWORD` | none, required | Password for the web interface and the desktop app. An empty value stops the server. |
-| `HDS_BIND` | `127.0.0.1:8750` | Address and port to listen on. Use `0.0.0.0:8750` to listen on the network. |
+| `HDS_BIND` | `127.0.0.1:8750` | Address and port to listen on. The default is this machine only. Use `0.0.0.0:8750` to listen on the network (see [Reach HDS from other computers](#reach-hds-from-other-computers)). |
 | `HDS_DATA_DIR` | `./data` | Folder for the database `hds.db`. The service sets `/var/lib/hds`. |
 | `HDS_ALLOWED_ROOTS` | `/mnt` | Colon-separated folders where the download folder may be. Absolute paths, no `..`. When the installer creates the file, it sets this to the download folder. |
 | `HF_TOKEN` | not set | Hugging Face token for gated or private models. |
@@ -103,9 +118,9 @@ The download folder itself is set in the web interface, not in this file. It mus
 
 ### Ownership and root_squash
 
-HDS does not run as root. It runs as the `hds` user. With NFS, the server checks the user id of each request. So the `hds` user needs write access to the share.
+HDS does not run as root. It runs as the `hds` user, or as the account you give with `--user`. With NFS, the server checks the user id of each request. So that user needs write access to the share.
 
-- Give `hds` the same id as the owner of the folder on the NFS server. Pass `--uid` and `--gid` to the installer.
+- Give `hds` the same id as the owner of the folder on the NFS server. Pass `--uid` and `--gid` to the installer. Or run the service as an account that already has that id, with `--user`.
 - `root_squash` on the NFS server does not affect HDS, because HDS never runs as root.
 
 ### Hard mounts
@@ -135,7 +150,7 @@ Create the marker once, from the storage settings in the web interface, or with 
 
 The service does not depend on the mount. It starts even when the share is missing. HDS then waits, and continues when the share and its `.hds-root` marker return.
 
-Automounts with an idle timeout are supported by the unit: new mounts reach the running service. The unit uses `ProtectSystem=full`, so system folders stay read-only. File permissions limit the `hds` user everywhere else.
+A mount that appears later reaches the running service, because the unit uses `MountFlags=slave`. HDS checks the share every 15 seconds, so an automount idle timeout usually does not fire while HDS is running. The unit uses `ProtectSystem=full`, so system folders stay read-only, and `ProtectHome` and `PrivateTmp` hide home folders and `/tmp`: this is why the download folder cannot be there. File permissions limit the service user everywhere else.
 
 An example `/etc/fstab` line. Replace the export with your own:
 
@@ -167,7 +182,7 @@ cargo build --release -p hds-server
 sudo bash deploy/install.sh "$PWD/target/release/hds-server" /mnt/models-share/models
 ```
 
-The installer replaces the binary and the unit, and restarts the service. It keeps `/etc/hds/hds.env`. Running downloads stop during the restart and continue afterwards from their partial files.
+The installer replaces the binary and the unit, and restarts the service. It keeps the content of `/etc/hds/hds.env` and the `--user` drop-in, if there is one. Running downloads stop during the restart and continue afterwards from their partial files.
 
 ## Desktop app
 
@@ -182,11 +197,11 @@ The binary is `target/release/hds-desktop`. This builds the program only. It doe
 Use it:
 
 1. Start the app. The first window asks for the server address, for example `http://192.168.1.20:8750`.
-2. Enter the address and connect. The app saves it in its settings file, `config.json`, in its config folder.
+2. Enter the address and connect. The app asks the server for `/api/health` first. It accepts the address only if an HDS server answers within 4 seconds, and it does not follow redirects. Then it saves the address in its settings file, `config.json`, in its config folder. It shows a message and saves nothing if the server does not answer, is not HDS, redirects to another address, or uses an HTTPS certificate that this computer does not trust (for example a self-signed one).
 3. Log in with `HDS_PASSWORD`.
 4. To use another server, choose the change-server item in the menu.
 
-Links to huggingface.co open in your browser. The app refuses other links. It only connects to the saved server.
+Links to huggingface.co open in your browser. The app refuses other links. It only connects to the saved server. It refuses the host name `tauri.localhost` and its subdomains, which the app uses for its own pages on some systems.
 
 ## HTTPS
 
@@ -197,26 +212,27 @@ A Caddy example:
 ```text
 hds.example.com {
     reverse_proxy 127.0.0.1:8750 {
-        header_up Host {host}
         flush_interval -1
     }
 }
 ```
 
-- `header_up Host {host}` keeps the original Host header. HDS compares the Origin and Host headers, and refuses requests where they differ.
+- Caddy passes the original Host header to HDS by default, so the example sets nothing for it. Do not change the Host header in the proxy: HDS compares the Origin and Host headers, and refuses requests where they differ.
 - `flush_interval -1` sends the event stream at once. HDS sends live job updates on `/api/events`, and buffering would delay them.
+
+The desktop app needs a certificate that this computer trusts. With a self-signed certificate it refuses to connect.
 
 This example is not tested here. Check it with `caddy validate` before you use it.
 
 ## Security notes
 
-- Use a long `HDS_PASSWORD`. The installer generates a 32-character one.
-- `/etc/hds/hds.env` is readable by root and by the `hds` group only (mode 0640). It holds the password and `HF_TOKEN`.
+- Use a long `HDS_PASSWORD` of letters and digits. The installer generates a 32-character one.
+- `/etc/hds/hds.env` is readable by root and by the group of the service account only (mode 0640; the `hds` group unless you used `--user`). It holds the password and `HF_TOKEN`.
 - HDS never returns the token. The API only says whether one is set.
 - Five wrong passwords per minute from one address give `429`.
 - The session cookie is HttpOnly and SameSite=Strict. Every non-GET request needs a JSON content type, and a foreign Origin is refused.
 - Logs do not contain signed download URLs.
-- The service runs as `hds`, with systemd hardening: no new privileges, no extra capabilities, a read-only system, a private `/tmp`, and only the network address families it needs.
+- The service runs as `hds` (or the account from `--user`), with systemd hardening: no new privileges, no extra capabilities, a read-only system, hidden home folders, a private `/tmp`, and only the network address families it needs.
 - Do not put HDS on the internet without HTTPS and a firewall.
 
 ## Development

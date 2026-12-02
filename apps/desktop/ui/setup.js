@@ -45,7 +45,17 @@
   } else if (params.get("error") === "timeout") {
     show(
       "error",
-      (server || "The server") + " did not answer in time. Check that it is the HDS server and that it is running, or enter a different address."
+      (server || "The server") + " did not answer in time. Check that it is the HDS server, that it is running and that you are on the same network, or enter a different address."
+    );
+  } else if (params.get("error") === "certificate") {
+    show(
+      "error",
+      (server || "The server") + " uses a certificate that this computer does not trust, for example a self-signed one. Use an address with a trusted certificate."
+    );
+  } else if (params.get("error") === "not-hds") {
+    show(
+      "error",
+      (server || "The server") + " answered, but it is not an HDS server. Check the address and the port."
     );
   } else if (params.get("error") === "unreachable") {
     show(

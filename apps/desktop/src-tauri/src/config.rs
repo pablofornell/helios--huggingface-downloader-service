@@ -154,6 +154,7 @@ mod tests {
             "javascript:alert(1)",
             "file:///etc/passwd",
             "http://u:p@x.lan",
+            "http://tauri.localhost",
             "",
         ] {
             let cfg = Config {

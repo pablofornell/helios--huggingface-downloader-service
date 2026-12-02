@@ -21,7 +21,8 @@ use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use url::Url;
 
 use external::RateLimit;
-use server_url::{normalize, origin_string, same_origin};
+use reach::Failure;
+use server_url::{describe_target, normalize, origin_string, same_origin};
 use watch::ConnectWatch;
 
 const MAIN_WINDOW: &str = "main";
@@ -84,20 +85,11 @@ fn app_local_base() -> Url {
     Url::parse(base).expect("static url")
 }
 
-/// What to call a refused address in a message: its origin, or just the scheme for
-/// URLs that have none (`file:`, `data:`, ...).
-fn describe_target(url: &Url) -> String {
-    match url.scheme() {
-        "http" | "https" => origin_string(url),
-        scheme => format!("{scheme}:"),
-    }
-}
-
-/// Probes `server` on a blocking thread.
-async fn probe(server: Url) -> Result<(), String> {
+/// Checks that `server` is an HDS server, on a blocking thread.
+async fn probe(server: Url) -> Result<(), Failure> {
     tauri::async_runtime::spawn_blocking(move || reach::check(&server))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| Failure::Unreachable(e.to_string()))?
 }
 
 fn main_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
@@ -105,8 +97,8 @@ fn main_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
         .ok_or_else(|| "The window is gone.".to_string())
 }
 
-/// Called by the setup page. Validates the address, checks that the server answers,
-/// saves it and moves the window there. The errors are shown to the user as they are.
+/// Called by the setup page. Validates the address, checks that an HDS server answers
+/// there, saves it and moves the window there. The errors are shown to the user as they are.
 #[tauri::command]
 async fn connect_server(
     app: AppHandle,
@@ -114,19 +106,27 @@ async fn connect_server(
     url: String,
 ) -> Result<(), String> {
     let server = normalize(&url).map_err(|e| e.to_string())?;
-    if probe(server.clone()).await.is_err() {
-        return Err(format!(
-            "Could not reach {}. Check the address and that the server is running.",
-            origin_string(&server)
-        ));
+    let origin = origin_string(&server);
+    // The attempt starts before the probe, so that "Change server" or a newer attempt
+    // can cancel this one while it waits.
+    let attempt = state.connect.arm();
+    let reachable = probe(server.clone()).await;
+    if !state.connect.is_current(attempt) {
+        return Err("Cancelled.".into());
     }
-    config::save(&state.config_dir, &config::Config::with_server(&server))
-        .map_err(|e| format!("Could not save the setting: {e}"))?;
+    if let Err(failure) = reachable {
+        state.connect.finish(attempt);
+        eprintln!("hds-desktop: {origin} rejected: {failure:?}");
+        return Err(failure.message(&origin));
+    }
+    config::save(&state.config_dir, &config::Config::with_server(&server)).map_err(|e| {
+        state.connect.finish(attempt);
+        format!("Could not save the setting: {e}")
+    })?;
     // The filter must know the new origin before the window navigates there.
     state.set_server(server.clone());
+    spawn_connect_timeout(app.clone(), attempt);
     let window = main_window(&app)?;
-    let attempt = state.connect.arm();
-    spawn_connect_timeout(app, attempt);
     window.navigate(server).map_err(|e| e.to_string())
 }
 
@@ -192,13 +192,14 @@ async fn open_saved_server(app: AppHandle, state: Arc<AppState>, server: Url) {
             }
             Err(e) => eprintln!("hds-desktop: {e}"),
         },
-        Err(e) => {
-            eprintln!("hds-desktop: {origin} unreachable: {e}");
-            give_up(
-                &app,
-                attempt,
-                &[("error", "unreachable"), ("server", &origin)],
-            );
+        Err(failure) => {
+            eprintln!("hds-desktop: {origin} rejected: {failure:?}");
+            let mut params = vec![("error", failure.code())];
+            if let Failure::Redirect(to) = &failure {
+                params.push(("to", to));
+            }
+            params.push(("server", &origin));
+            give_up(&app, attempt, &params);
         }
     }
 }
