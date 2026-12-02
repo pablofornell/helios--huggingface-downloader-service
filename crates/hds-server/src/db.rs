@@ -20,7 +20,8 @@ const KEY_PARALLEL_FILES: &str = "parallel_files";
 
 /// Each entry upgrades the schema by one `user_version`. Never edit an entry
 /// that has shipped; append a new one.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
     CREATE TABLE settings (
         key   TEXT PRIMARY KEY NOT NULL,
         value TEXT NOT NULL
@@ -63,7 +64,16 @@ const MIGRATIONS: &[&str] = &["
         error      TEXT,
         PRIMARY KEY (job_id, path)
     ) WITHOUT ROWID;
-    "];
+    ",
+    // Temporary folders that must be removed. Kept apart from `jobs` so that
+    // the removal survives a crash, a hung storage and the job's own deletion.
+    "
+    CREATE TABLE cleanups (
+        job_id TEXT PRIMARY KEY NOT NULL,
+        root   TEXT NOT NULL
+    ) WITHOUT ROWID;
+    ",
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -472,6 +482,16 @@ impl Db {
             .optional()?)
     }
 
+    /// All queued jobs, oldest first.
+    pub fn queued_jobs(&self) -> Result<Vec<JobRow>, DbError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "{JOB_SELECT} WHERE j.state = 'queued' ORDER BY j.seq ASC"
+        ))?;
+        let rows = stmt.query_map([], job_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// The unfinished job (queued, running, paused or failed) for a model and root.
     pub fn find_unfinished(&self, model_id: &str, root: &str) -> Result<Option<JobRow>, DbError> {
         Ok(self
@@ -492,6 +512,8 @@ impl Db {
     /// Returns whether the change was applied. `started_at` is set the first
     /// time the job runs; `finished_at` on done/failed/cancelled and cleared
     /// otherwise. Wait reason and error are replaced by those in `change`.
+    /// Done and cancelled jobs get their temporary folder scheduled for removal
+    /// in the same transaction.
     pub fn set_job_state(
         &self,
         id: &str,
@@ -522,6 +544,9 @@ impl Db {
                 now
             ],
         )?;
+        if matches!(to, JobState::Done | JobState::Cancelled) {
+            schedule_cleanup(&tx, id)?;
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -562,6 +587,43 @@ impl Db {
         Ok(n > 0)
     }
 
+    /// Stores the progress of several files in one transaction.
+    pub fn save_progress(&self, job_id: &str, files: &[(String, i64)]) -> Result<(), DbError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt =
+                tx.prepare("UPDATE job_files SET done_bytes = ?3 WHERE job_id = ?1 AND path = ?2")?;
+            for (path, done) in files {
+                stmt.execute(params![job_id, path, done])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// failed -> queued; its failed files become pending again.
+    pub fn retry_job(&self, id: &str) -> Result<bool, DbError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let n = tx.execute(
+            "UPDATE jobs SET state = 'queued', wait_reason = NULL, error_code = NULL,
+                 error_message = NULL, finished_at = NULL
+             WHERE id = ?1 AND state = 'failed'",
+            [id],
+        )?;
+        if n == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE job_files SET state = 'pending', error = NULL
+             WHERE job_id = ?1 AND state = 'failed'",
+            [id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn set_file_sha256(&self, job_id: &str, path: &str, sha256: &str) -> Result<bool, DbError> {
         let n = self.lock().execute(
             "UPDATE job_files SET sha256 = ?3 WHERE job_id = ?1 AND path = ?2",
@@ -596,6 +658,45 @@ impl Db {
             .execute("DELETE FROM jobs WHERE id = ?1", [id])?;
         Ok(n > 0)
     }
+
+    /// Deletes a done, failed or cancelled job and schedules the removal of its
+    /// temporary folder. Returns whether a row was deleted.
+    pub fn delete_finished_job(&self, id: &str) -> Result<bool, DbError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        schedule_cleanup(&tx, id)?;
+        let n = tx.execute(
+            "DELETE FROM jobs WHERE id = ?1 AND state IN ('done','failed','cancelled')",
+            [id],
+        )?;
+        if n == 0 {
+            return Ok(false); // the transaction rolls back, with the cleanup
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Temporary folders to remove, as `(job id, root)`.
+    pub fn pending_cleanups(&self) -> Result<Vec<(String, String)>, DbError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT job_id, root FROM cleanups ORDER BY job_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn cleanup_done(&self, job_id: &str) -> Result<(), DbError> {
+        self.lock()
+            .execute("DELETE FROM cleanups WHERE job_id = ?1", [job_id])?;
+        Ok(())
+    }
+}
+
+fn schedule_cleanup(conn: &Connection, job_id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO cleanups (job_id, root) SELECT id, root FROM jobs WHERE id = ?1",
+        [job_id],
+    )?;
+    Ok(())
 }
 
 fn files_of(conn: &Connection, job_id: &str) -> rusqlite::Result<Vec<FileRow>> {
@@ -897,5 +998,61 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM job_files", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn cleanup_is_scheduled_with_the_state_change() {
+        let (_dir, db) = open_temp();
+        db.insert_job(&job("j1", "o/m", "/mnt")).unwrap();
+        db.insert_job(&job("j2", "o/n", "/mnt")).unwrap();
+        // Not finished: nothing is deleted and nothing is scheduled.
+        assert!(!db.delete_finished_job("j1").unwrap());
+        assert!(!db.delete_finished_job("nope").unwrap());
+        assert!(db.pending_cleanups().unwrap().is_empty());
+
+        let queued = [JobState::Queued];
+        db.set_job_state("j1", &queued, &StateChange::to(JobState::Cancelled))
+            .unwrap();
+        db.set_job_state("j2", &queued, &StateChange::to(JobState::Paused))
+            .unwrap();
+        let expected = vec![("j1".to_owned(), "/mnt".to_owned())];
+        assert_eq!(db.pending_cleanups().unwrap(), expected);
+        // The entry outlives the job row.
+        assert!(db.delete_finished_job("j1").unwrap());
+        assert!(db.get_job("j1").unwrap().is_none());
+        assert_eq!(db.pending_cleanups().unwrap(), expected);
+        db.cleanup_done("j1").unwrap();
+        assert!(db.pending_cleanups().unwrap().is_empty());
+    }
+
+    #[test]
+    fn retry_resets_failed_files_only_for_failed_jobs() {
+        let (_dir, db) = open_temp();
+        db.insert_job(&job("j1", "o/m", "/mnt")).unwrap();
+        assert!(!db.retry_job("j1").unwrap());
+        db.set_file_state("j1", "a.bin", FileState::Done, None)
+            .unwrap();
+        db.set_file_state("j1", "sub/b.bin", FileState::Failed, Some("bad"))
+            .unwrap();
+        db.save_progress(
+            "j1",
+            &[("a.bin".to_owned(), 10), ("sub/b.bin".to_owned(), 7)],
+        )
+        .unwrap();
+        db.set_job_state(
+            "j1",
+            &[JobState::Queued],
+            &StateChange::to(JobState::Failed).with_error("network", "x"),
+        )
+        .unwrap();
+        assert!(db.retry_job("j1").unwrap());
+        let d = db.get_job_detail("j1").unwrap().unwrap();
+        assert_eq!(d.job.state, JobState::Queued);
+        assert!(d.job.error.is_none() && d.job.finished_at.is_none());
+        assert_eq!(d.job.done_bytes, 17);
+        assert_eq!(d.files[0].state, FileState::Done);
+        assert_eq!(d.files[1].state, FileState::Pending);
+        assert!(d.files[1].error.is_none());
+        assert_eq!(db.queued_jobs().unwrap().len(), 1);
     }
 }
