@@ -3,12 +3,40 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>HELIOS</title>
+    <meta name="color-scheme" content="light dark" />
+    <title>HDS</title>
+    <link rel="icon" type="image/svg+xml" href="logo.svg" />
+    <link rel="stylesheet" href="setup.css" />
+    <script src="setup.js" defer></script>
   </head>
   <body>
-    <main>
-      <h1>HELIOS</h1>
-      <p>Desktop shell skeleton.</p>
+    <main class="card">
+      <img class="logo" src="logo.svg" alt="" width="56" height="56" />
+      <h1>HDS</h1>
+      <p class="subtitle">Huggingface Downloader Service</p>
+
+      <form id="form" novalidate>
+        <label for="server">Server address</label>
+        <input
+          id="server"
+          name="server"
+          type="text"
+          inputmode="url"
+          autocomplete="off"
+          autocapitalize="off"
+          spellcheck="false"
+          placeholder="http://192.168.1.20:8750"
+          aria-describedby="hint status"
+        />
+        <p id="hint" class="hint">The address of the HDS server on your network, with the port if it has one.</p>
+
+        <p id="status" class="status" role="status" aria-live="polite" hidden>
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="status-text"></span>
+        </p>
+
+        <button id="submit" type="submit">Connect</button>
+      </form>
     </main>
   </body>
 </html>

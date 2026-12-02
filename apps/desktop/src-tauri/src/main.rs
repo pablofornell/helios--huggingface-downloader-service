@@ -1,5 +1,5 @@
-//! HELIOS desktop shell entry point.
+//! HDS desktop shell entry point.
 
 fn main() {
-    helios_desktop_lib::run()
+    hds_desktop_lib::run()
 }

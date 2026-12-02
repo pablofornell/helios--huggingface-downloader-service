@@ -1,7 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for the main window",
+  "description": "Local setup page only: may call connect_server and nothing else. No remote URLs are listed, so the server origin gets no IPC access at all.",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "local": true,
+  "permissions": ["allow-connect-server"]
 }

@@ -1,20 +1,14 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "HELIOS",
+  "productName": "HDS",
   "version": "0.1.0",
-  "identifier": "com.helios.desktop",
+  "identifier": "com.helios.hds",
   "build": {
     "frontendDist": "../ui"
   },
   "app": {
-    "windows": [
-      {
-        "label": "main",
-        "title": "HELIOS",
-        "width": 1200,
-        "height": 800
-      }
-    ],
+    "withGlobalTauri": false,
+    "windows": [],
     "security": {
       "csp": "default-src 'self'"
     }
