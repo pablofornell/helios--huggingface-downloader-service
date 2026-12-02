@@ -41,6 +41,12 @@
   let revisionText = $state('');
   let abort: AbortController | null = null;
   const selected = new SvelteSet<string>();
+  let barHeight = $state(0);
+
+  $effect(() => {
+    toasts.lift = model?.files.length ? barHeight : 0;
+    return () => (toasts.lift = 0);
+  });
 
   async function load(forId: string, forRevision: string) {
     abort?.abort();
@@ -75,15 +81,22 @@
   const size = $derived(
     model ? model.files.reduce((sum, file) => sum + (selected.has(file.path) ? file.size : 0), 0) : 0,
   );
-  const mine = $derived(live.byModel.get(id));
+  // The Hub redirects old names. Jobs and folders use the name that it answers with.
+  const realId = $derived(model?.id ?? id);
+  const mine = $derived(live.byModel.get(realId));
   const active = $derived(mine?.active && mine.active.state !== 'failed' ? mine.active : null);
   const owned = $derived(mine?.done ?? null);
   const storage = $derived(live.storage);
   const needsSetup = $derived(storage?.state === 'not_configured');
   const over = $derived(live.available != null && size > live.available ? size - live.available : 0);
-  const destination = $derived(
-    session.settings?.download_path ? `${session.settings.download_path.replace(/\/$/, '')}/${id}` : null,
+  // The storage comes with the live events, so it also follows a change in another tab.
+  const folder = $derived(storage ? storage.path : (session.settings?.download_path ?? null));
+  const destination = $derived(folder ? `${folder.replace(/\/$/, '')}/${realId}` : null);
+  /** The unfinished job that a new one would clash with. The server refuses the new one. */
+  const blocking = $derived(
+    live.jobs.find((job) => job.destination === destination && job.state !== 'done' && job.state !== 'cancelled') ?? null,
   );
+  const failedBefore = $derived(blocking?.state === 'failed' ? blocking : null);
   const formats = $derived(
     model ? ['gguf', 'safetensors', 'onnx', 'mlx', 'pytorch'].filter((tag) => model!.tags.includes(tag) || model!.library_name === tag) : [],
   );
@@ -131,8 +144,8 @@
       <ChevronRight size={15} class="rotate-180" aria-hidden="true" />{S.model.back}
     </a>
     <div class="mt-3 flex items-start gap-x-2">
-      <h1 tabindex="-1" class="min-w-0 text-xl leading-snug [overflow-wrap:anywhere] sm:text-2xl"><ModelName {id} /></h1>
-      <CopyButton text={id} label={S.common.copyOf(S.model.copyId)} />
+      <h1 tabindex="-1" class="min-w-0 text-xl leading-snug [overflow-wrap:anywhere] sm:text-2xl"><ModelName id={realId} /></h1>
+      <CopyButton text={realId} label={S.common.copyOf(S.model.copyId)} />
     </div>
     {#if model}
       <div class="mt-3 flex flex-wrap items-center gap-2">
@@ -183,17 +196,22 @@
           <Notice tone={token ? 'info' : 'warn'} title={S.model.gatedTitle}>
             <p>{token ? S.model.gatedWithToken : S.model.gatedNoToken}</p>
             {#snippet actions()}
-              <a class="btn btn-sm" href={hubUrl(id)} target="_blank" rel="noopener noreferrer" aria-label={S.common.opensHub}>{S.common.hub}<ExternalLink size={14} aria-hidden="true" /></a>
+              <a class="btn btn-sm" href={hubUrl(realId)} target="_blank" rel="noopener noreferrer" aria-label={S.common.opensHub}>{S.common.hub}<ExternalLink size={14} aria-hidden="true" /></a>
               {#if !token}<a class="btn btn-sm" href={href.settings()}>{S.model.tokenHelp}</a>{/if}
             {/snippet}
           </Notice>
         {/if}
         {#if active}
-          <a href={href.downloads()} class="card flex items-center gap-3.5 px-4 py-3 hover:bg-raised">
+          <a href={href.downloads(active.id)} class="card flex items-center gap-3.5 px-4 py-3 hover:bg-raised">
             <RayDial size={36} value={active.done_bytes / Math.max(1, active.total_bytes)} tone={active.state === 'paused' ? 'muted' : 'sun'} />
             <span class="min-w-0 flex-1"><span class="block font-semibold">{S.model.alreadyActive}</span><span class="nums block text-sm text-ink-2">{S.model.alreadyActiveText(S.jobState[active.state], percent(active.done_bytes, active.total_bytes))}</span></span>
             <ChevronRight size={18} class="text-ink-3" aria-hidden="true" />
           </a>
+        {:else if failedBefore}
+          <Notice tone="danger" title={S.model.lastFailed}>
+            <p>{S.model.lastFailedText}</p>
+            {#snippet actions()}<a class="btn btn-sm" href={href.downloads(failedBefore.id)}>{S.model.viewJob}</a>{/snippet}
+          </Notice>
         {:else if owned}
           <a href={href.library()} class="card flex items-center gap-3.5 px-4 py-3 hover:bg-raised">
             <CircleCheck size={26} class="shrink-0 text-ok" aria-hidden="true" />
@@ -236,18 +254,26 @@
           </dl>
           <p class="py-3 text-ink-2">{S.model.commitNote}</p>
         </div>
-        <a class="btn w-full" href={hubUrl(id, revision)} target="_blank" rel="noopener noreferrer">{S.common.openHub}<ExternalLink size={15} aria-hidden="true" /><span class="sr-only">{S.common.newTab}</span></a>
+        <a class="btn w-full" href={hubUrl(realId, revision)} target="_blank" rel="noopener noreferrer">{S.common.openHub}<ExternalLink size={15} aria-hidden="true" /><span class="sr-only">{S.common.newTab}</span></a>
       </aside>
     </div>
   {/if}
 </div>
 
 {#if model && model.files.length}
-  <section class="bar fixed inset-x-0 bottom-15 z-20 border-t border-line bg-bg md:bottom-0" aria-label={S.model.barLabel} data-testid="download-bar">
+  <section bind:clientHeight={barHeight} class="bar fixed inset-x-0 bottom-15 z-20 border-t border-line bg-bg md:bottom-0" aria-label={S.model.barLabel} data-testid="download-bar">
     <div class="page py-2.5">
       {#if sendError}
         {@const known = explain(sendError.code)}
-        <p role="alert" class="mb-2 text-sm text-danger"><span class="font-semibold">{known.title}.</span> {known.text}{#if sendError.code === 'duplicate_job'}{' '}<a class="link" href={href.downloads()}>{S.model.viewDownloads}</a>{/if}</p>
+        <p role="alert" class="mb-2 text-sm text-danger">
+          <span class="font-semibold">{known.title}.</span>
+          {#if sendError.code === 'duplicate_job'}
+            {failedBefore ? S.model.duplicateFailed : S.model.duplicate}
+            <a class="link whitespace-nowrap" href={href.downloads(blocking?.id)}>{blocking ? S.model.viewJob : S.model.viewDownloads}</a>
+          {:else}
+            {sendError.code === 'invalid_request' ? sendError.message : known.text}
+          {/if}
+        </p>
       {/if}
       <div class="flex items-center gap-4">
         <div class="min-w-0 flex-1 lg:flex lg:items-center lg:gap-8">

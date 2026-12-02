@@ -10,6 +10,8 @@ class Toasts {
   items = $state<Toast[]>([]);
   /** Read by the live region in App.svelte. */
   announcement = $state('');
+  /** Height of a bar at the bottom of the page. The toasts stay above it. */
+  lift = $state(0);
   #next = 1;
   #timers = new Map<number, ReturnType<typeof setTimeout>>();
 

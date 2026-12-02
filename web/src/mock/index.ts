@@ -352,7 +352,7 @@ export function installMock(): void {
       if (!settings.download_path) return fail(409, 'not_initialized', 'No download path.');
       if (is('no-space')) return fail(507, 'insufficient_space', 'Not enough free space.');
       const model = byId(body.model_id);
-      const open = jobs.some((job) => job.model_id === model.id && ['queued', 'running', 'paused'].includes(job.state));
+      const open = jobs.some((job) => job.model_id === model.id && ['queued', 'running', 'paused', 'failed'].includes(job.state));
       if (open) return fail(409, 'duplicate_job', 'An unfinished job exists.');
       const all = detail(model, body.revision).files;
       const wanted = body.files ? all.filter((file) => body.files.includes(file.path)) : all;

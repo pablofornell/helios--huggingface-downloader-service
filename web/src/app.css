@@ -210,6 +210,14 @@
   main:focus {
     outline: none;
   }
+  article:focus {
+    outline: none;
+  }
+  /* A link to one download marks it. */
+  article.marked {
+    outline: 2px solid var(--sun-strong);
+    outline-offset: 2px;
+  }
   ::selection {
     background: color-mix(in oklab, var(--sun) 45%, transparent);
   }

@@ -74,7 +74,7 @@ export const S = {
     short: {
       ok: 'Ready',
       not_configured: 'Set up',
-      not_initialized: 'Set up',
+      not_initialized: 'Not ready',
       unavailable: 'Offline',
       stalled: 'Stalled',
     } satisfies Record<StorageState, string>,
@@ -97,7 +97,7 @@ export const S = {
 
   connection: {
     lostTitle: 'No connection to the server',
-    lostText: 'Trying to reconnect. The numbers on this page may be old. Downloads keep running on the server.',
+    lostText: 'Trying to reconnect. The numbers on this page may be old. Downloads continue while the server runs.',
     back: 'Connected again.',
   },
 
@@ -215,6 +215,11 @@ export const S = {
     viewDownloads: 'View downloads',
     alreadyActive: 'This model is already in Downloads',
     alreadyActiveText: (state: string, pct: number) => `${state}, ${pct}%`,
+    lastFailed: 'The last download of this model failed',
+    lastFailedText: 'Retry it, or remove it from Downloads before you start a new one.',
+    duplicate: 'Only one download can write to the same folder. Wait until it ends, or cancel it.',
+    duplicateFailed: 'The last download of this model failed, and it is still in Downloads. Retry it there. To choose other files, remove it first.',
+    viewJob: 'Go to that download',
     inLibrary: 'This model is in your library',
     inLibrarySame: 'You have files from this commit.',
     inLibraryOther: (commit: string) => `You have files from commit ${commit}. This revision is at a different commit.`,
@@ -275,8 +280,9 @@ export const S = {
     },
     actionOn: (action: string, model: string) => `${action} ${model}`,
     cancelTitle: 'Cancel this download?',
-    cancelText: (model: string) => `HDS stops downloading ${model}. You cannot resume it after this.`,
+    cancelText: (model: string) => `HDS stops downloading ${model} and deletes the unfinished files. You cannot resume it after this.`,
     cancelProgress: (done: string, total: string) => `${done} of ${total} is already downloaded.`,
+    cancelKept: (n: number) => (n === 1 ? 'The 1 finished file stays in the model folder:' : `The ${n} finished files stay in the model folder:`),
     cancelConfirm: 'Cancel download',
     cancelKeep: 'Keep downloading',
     removeTitle: 'Remove from the list?',

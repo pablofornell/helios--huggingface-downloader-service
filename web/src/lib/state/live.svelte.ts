@@ -28,6 +28,9 @@ class Live {
   #disconnect: (() => void) | null = null;
   #sampler: ReturnType<typeof setInterval> | undefined;
   #lostTimer: ReturnType<typeof setTimeout> | undefined;
+  /** How many events arrived, in total and per job. See `#unseen`. */
+  #events = 0;
+  #jobEvents = new Map<string, number>();
 
   start(): void {
     if (this.#disconnect) return;
@@ -46,10 +49,20 @@ class Live {
         }, 1500);
       },
       probe: () => this.refresh(),
-      onSnapshot: ({ jobs, storage }) => this.#replace(jobs, storage),
-      onJob: (job) => this.#put(job),
-      onJobRemoved: (id) => this.#drop(id),
+      onSnapshot: ({ jobs, storage }) => {
+        this.#count();
+        this.#replace(jobs, storage);
+      },
+      onJob: (job) => {
+        this.#count(job.id);
+        this.#put(job);
+      },
+      onJobRemoved: (id) => {
+        this.#count(id);
+        this.#drop(id);
+      },
       onStorage: (storage) => {
+        this.#count();
         this.storage = storage;
       },
     });
@@ -72,14 +85,31 @@ class Live {
     this.connection = 'connecting';
     this.speeds = [];
     this.busy = new Set();
+    this.#jobEvents.clear();
+  }
+
+  #count(id?: string): void {
+    this.#events += 1;
+    if (id) this.#jobEvents.set(id, (this.#jobEvents.get(id) ?? 0) + 1);
+  }
+
+  /**
+   * Call before a request. The returned function says if the answer is still the newest news:
+   * an event that arrived in between is newer, and the stream will also bring this change.
+   */
+  #unseen(id?: string): () => boolean {
+    const now = () => (id ? (this.#jobEvents.get(id) ?? 0) : this.#events);
+    const before = now();
+    return () => now() === before;
   }
 
   /** Loads the same data without the stream. Returns false when the session is over. */
   async refresh(): Promise<boolean> {
+    const current = this.#unseen();
     try {
       const [{ jobs }, storage] = await Promise.all([api.jobs(), api.storage()]);
       if (!this.#disconnect) return false;
-      this.#replace(jobs, storage);
+      if (current()) this.#replace(jobs, storage);
       this.error = null;
       return true;
     } catch (error) {
@@ -137,18 +167,21 @@ class Live {
   /* ---------------------------------------------------------- actions */
 
   async loadFiles(id: string): Promise<void> {
+    const current = this.#unseen(id);
     const detail = await api.job(id);
-    this.files = { ...this.files, [id]: detail.files };
+    if (current()) this.files = { ...this.files, [id]: detail.files };
   }
 
+  /** A job that this page has just created. The stream may have brought it first. */
   add(job: JobDetail): void {
-    this.#put(job);
+    if (!this.#jobEvents.has(job.id)) this.#put(job);
   }
 
   async act(job: Job, action: JobAction): Promise<void> {
     await this.#run(job.id, async () => {
+      const current = this.#unseen(job.id);
       const next = await api.jobAction(job.id, action);
-      this.#put(next);
+      if (current()) this.#put(next);
     });
   }
 
@@ -172,6 +205,7 @@ class Live {
       return true;
     } catch (error) {
       if (!(error instanceof ApiError)) throw error;
+      if (error.code === 'unauthorized') return false; // The login screen explains it.
       const { title, text } = explain(error.code);
       toasts.show({ kind: 'error', title, text });
       // The list here may be behind the server.
@@ -231,7 +265,7 @@ class Live {
           kind: 'error',
           title: S.downloads.toastFailed,
           text: job.model_id,
-          action: { label: S.model.viewDownloads, href: href.downloads() },
+          action: { label: S.model.viewJob, href: href.downloads(job.id) },
         },
         false,
       );

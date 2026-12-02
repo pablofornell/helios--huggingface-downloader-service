@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
-    "test": "playwright test"
+    "test": "playwright test",
+    "test:real": "playwright test -c playwright.real.config.ts"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",

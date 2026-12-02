@@ -18,7 +18,7 @@
   const line = $derived(wait ? wait.title : eta ? S.downloads.etaLeft(eta) : S.downloads.etaUnknown);
 </script>
 
-<article class="card overflow-hidden" data-testid="job-hero" aria-label={job.model_id}>
+<article id="job-{job.id}" tabindex="-1" class="card overflow-hidden" data-testid="job-hero" aria-label={job.model_id}>
   <div class="grid items-center gap-x-8 gap-y-5 p-5 md:grid-cols-[17.5rem_minmax(0,1fr)] md:p-6">
     <SunArc {value} active={!wait} label={S.downloads.progressOf(job.model_id)} valueText="{pct}%, {line}">
       <span class="nums text-5xl leading-none font-semibold tracking-tight">{pct}<span class="text-2xl font-medium text-ink-3">%</span></span>

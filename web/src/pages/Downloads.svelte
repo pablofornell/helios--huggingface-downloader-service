@@ -7,8 +7,26 @@
   import Sparkline from '../lib/components/Sparkline.svelte';
   import { bytes, duration, speed } from '../lib/format';
   import { live } from '../lib/state/live.svelte';
-  import { href } from '../lib/state/router.svelte';
+  import { href, router } from '../lib/state/router.svelte';
   import { S } from '../lib/strings';
+
+  // A link to one job: bring it into view. Once, so that later events do not move the page.
+  let shownJob = '';
+  $effect(() => {
+    const id = router.route.params.get('job') ?? '';
+    if (id === shownJob || !live.loaded) return;
+    shownJob = id;
+    // After the router scrolled the new page to its top.
+    if (id) setTimeout(() => mark(id));
+  });
+
+  function mark(id: string) {
+    const card = document.getElementById(`job-${id}`);
+    if (!card) return;
+    card.focus();
+    card.classList.add('marked');
+    card.addEventListener('blur', () => card.classList.remove('marked'), { once: true });
+  }
 
   const sections = $derived([
     { key: 'failed' as const, jobs: live.failed },

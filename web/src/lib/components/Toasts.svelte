@@ -12,7 +12,8 @@
 
 <section
   aria-label={S.toasts}
-  class="pointer-events-none fixed inset-x-3 bottom-20 z-40 flex flex-col items-end gap-2 sm:right-5 sm:left-auto sm:w-96 md:bottom-5"
+  style:--lift="{toasts.lift}px"
+  class="toasts pointer-events-none fixed inset-x-3 z-40 flex flex-col items-end gap-2 sm:right-5 sm:left-auto sm:w-96"
 >
   {#each toasts.items as toast (toast.id)}
     {@const Icon = icons[toast.kind]}
@@ -40,6 +41,14 @@
 </section>
 
 <style>
+  .toasts {
+    bottom: calc(5rem + var(--lift));
+  }
+  @media (width >= 48rem) {
+    .toasts {
+      bottom: calc(1.25rem + var(--lift));
+    }
+  }
   .toast {
     animation: rise 180ms ease-out;
   }

@@ -20,7 +20,7 @@
   const id = $props.id();
 </script>
 
-<article class="card px-4 py-3" data-testid="job-{job.state}" aria-label={job.model_id}>
+<article id="job-{job.id}" tabindex="-1" class="card px-4 py-3" data-testid="job-{job.state}" aria-label={job.model_id}>
   <div class="flex flex-wrap items-center gap-x-4 gap-y-2.5">
     <div class="flex min-w-0 flex-1 basis-72 items-center gap-3.5">
       <RayDial size={38} {value} {tone} />

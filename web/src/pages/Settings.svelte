@@ -68,7 +68,10 @@
     if (!trimmed || working) return;
     void run('test', async () => {
       result = null;
-      result = await api.testStorage(trimmed);
+      const asked = trimmed;
+      result = await api.testStorage(asked);
+      // The server answers with the path in its short form, without `//` or `/./`.
+      if (trimmed === asked && asked !== result.path) path = result.path;
     });
   };
 
@@ -174,6 +177,7 @@
             {#if problem}
               {@const known = explain(problem.code)}
               <p class="mt-2 text-danger"><span class="font-semibold">{known.title}.</span> {known.text}</p>
+              {#if problem.message && problem.code !== 'offline' && problem.code !== 'path_not_allowed'}<p class="mt-1 font-mono text-xs text-ink-2 [overflow-wrap:anywhere]">{problem.message}</p>{/if}
             {/if}
           </div>
         </form>

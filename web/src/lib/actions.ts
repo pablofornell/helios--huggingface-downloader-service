@@ -37,7 +37,9 @@ export async function cancelJob(job: Job): Promise<void> {
       ...(job.done_bytes > 0
         ? [S.downloads.cancelProgress(bytes(job.done_bytes), bytes(job.total_bytes))]
         : []),
+      ...(job.files_done > 0 ? [S.downloads.cancelKept(job.files_done)] : []),
     ],
+    code: job.files_done > 0 ? job.destination : undefined,
     confirmLabel: S.downloads.cancelConfirm,
     cancelLabel: S.downloads.cancelKeep,
     danger: true,

@@ -47,7 +47,8 @@ export const href = {
     `#/model/${id.split('/').map(encodeURIComponent).join('/')}${buildQuery({
       revision: revision === 'main' ? null : revision,
     })}`,
-  downloads: () => '#/downloads',
+  /** With a job id, the page shows that job and moves the focus to it. */
+  downloads: (job?: string) => `#/downloads${buildQuery({ job })}`,
   library: () => '#/library',
   settings: () => '#/settings',
 };
