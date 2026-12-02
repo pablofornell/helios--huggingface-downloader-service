@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["crates/helios-server", "apps/desktop/src-tauri"]
+default-members = ["crates/helios-server"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+strip = true

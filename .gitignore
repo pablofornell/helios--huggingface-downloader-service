@@ -1,0 +1,8 @@
+target
+node_modules
+web/dist/*
+!web/dist/.gitkeep
+web/test-results
+web/playwright-report
+.env
+apps/desktop/src-tauri/gen
