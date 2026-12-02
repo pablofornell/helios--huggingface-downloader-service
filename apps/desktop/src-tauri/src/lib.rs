@@ -2,24 +2,33 @@
 //!
 //! The window first shows the bundled setup page (local origin), asks for the server
 //! address, saves it and navigates there. Only the local pages can call app commands.
+//! Links to huggingface.co go to the system browser; every other link is refused.
 
 mod config;
+mod external;
 mod reach;
 mod server_url;
+mod watch;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::webview::NewWindowResponse;
+use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use url::Url;
 
+use external::RateLimit;
 use server_url::{normalize, origin_string, same_origin};
+use watch::ConnectWatch;
 
 const MAIN_WINDOW: &str = "main";
 const MENU_CHANGE_SERVER: &str = "change-server";
 const MENU_RELOAD: &str = "reload";
+/// How long the saved server gets to load its page before the window returns to setup.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Shared between the commands, the menu and the navigation filter.
 struct AppState {
@@ -28,6 +37,10 @@ struct AppState {
     local_base: Url,
     /// The saved server; the only remote origin the window may visit.
     server: Mutex<Option<Url>>,
+    /// The running attempt to load the saved server's page, if any.
+    connect: ConnectWatch,
+    /// Limits how often a page can make the app launch the system browser.
+    browser_limit: RateLimit,
 }
 
 impl AppState {
@@ -71,6 +84,15 @@ fn app_local_base() -> Url {
     Url::parse(base).expect("static url")
 }
 
+/// What to call a refused address in a message: its origin, or just the scheme for
+/// URLs that have none (`file:`, `data:`, ...).
+fn describe_target(url: &Url) -> String {
+    match url.scheme() {
+        "http" | "https" => origin_string(url),
+        scheme => format!("{scheme}:"),
+    }
+}
+
 /// Probes `server` on a blocking thread.
 async fn probe(server: Url) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || reach::check(&server))
@@ -102,28 +124,82 @@ async fn connect_server(
         .map_err(|e| format!("Could not save the setting: {e}"))?;
     // The filter must know the new origin before the window navigates there.
     state.set_server(server.clone());
-    main_window(&app)?
-        .navigate(server)
-        .map_err(|e| e.to_string())
+    let window = main_window(&app)?;
+    let attempt = state.connect.arm();
+    spawn_connect_timeout(app, attempt);
+    window.navigate(server).map_err(|e| e.to_string())
+}
+
+/// Sends the window back to the setup page with a message, but only if attempt `id`
+/// is still the running one (not loaded, not replaced, not abandoned by the user).
+fn give_up(app: &AppHandle, id: u64, params: &[(&str, &str)]) {
+    let Some(state) = app.try_state::<Arc<AppState>>() else {
+        return;
+    };
+    if state.connect.finish(id) {
+        back_to_setup(app, &state, params);
+    }
+}
+
+fn back_to_setup(app: &AppHandle, state: &AppState, params: &[(&str, &str)]) {
+    eprintln!("hds-desktop: returning to the setup page ({params:?})");
+    match main_window(app) {
+        Ok(window) => {
+            if let Err(e) = window.navigate(state.setup_url(params)) {
+                eprintln!("hds-desktop: could not return to setup: {e}");
+            }
+        }
+        Err(e) => eprintln!("hds-desktop: {e}"),
+    }
+}
+
+/// After [`CONNECT_TIMEOUT`], returns to the setup page unless the attempt has ended.
+fn spawn_connect_timeout(app: AppHandle, id: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(CONNECT_TIMEOUT);
+        let Some(state) = app.try_state::<Arc<AppState>>() else {
+            return;
+        };
+        if !state.connect.is_current(id) {
+            return;
+        }
+        let server = state
+            .server()
+            .map(|s| origin_string(&s))
+            .unwrap_or_default();
+        eprintln!("hds-desktop: {server} did not load in time");
+        give_up(&app, id, &[("error", "timeout"), ("server", &server)]);
+    });
 }
 
 /// Start-up: go straight to the saved server, or back to the setup page with a message.
 async fn open_saved_server(app: AppHandle, state: Arc<AppState>, server: Url) {
     let origin = origin_string(&server);
-    let target = match probe(server.clone()).await {
-        Ok(()) => server,
+    // The timer covers the probe and the page load together.
+    let attempt = state.connect.arm();
+    spawn_connect_timeout(app.clone(), attempt);
+    let reachable = probe(server.clone()).await;
+    // The user may have picked "Change server" while the probe ran.
+    if !state.connect.is_current(attempt) {
+        return;
+    }
+    match reachable {
+        Ok(()) => match main_window(&app) {
+            Ok(window) => {
+                if let Err(e) = window.navigate(server) {
+                    eprintln!("hds-desktop: navigation failed: {e}");
+                }
+            }
+            Err(e) => eprintln!("hds-desktop: {e}"),
+        },
         Err(e) => {
             eprintln!("hds-desktop: {origin} unreachable: {e}");
-            state.setup_url(&[("error", "unreachable"), ("server", &origin)])
+            give_up(
+                &app,
+                attempt,
+                &[("error", "unreachable"), ("server", &origin)],
+            );
         }
-    };
-    match main_window(&app) {
-        Ok(window) => {
-            if let Err(e) = window.navigate(target) {
-                eprintln!("hds-desktop: navigation failed: {e}");
-            }
-        }
-        Err(e) => eprintln!("hds-desktop: {e}"),
     }
 }
 
@@ -135,12 +211,16 @@ fn on_menu_event(app: &AppHandle, id: &str) {
         return;
     };
     let result = match id {
-        MENU_CHANGE_SERVER => match state.server() {
-            Some(server) => {
-                window.navigate(state.setup_url(&[("server", &origin_string(&server))]))
+        MENU_CHANGE_SERVER => {
+            // The user takes over: a running connection attempt must not pull them back.
+            state.connect.finish_any();
+            match state.server() {
+                Some(server) => {
+                    window.navigate(state.setup_url(&[("server", &origin_string(&server))]))
+                }
+                None => window.navigate(state.setup_url(&[])),
             }
-            None => window.navigate(state.setup_url(&[])),
-        },
+        }
         MENU_RELOAD => window.reload(),
         _ => Ok(()),
     };
@@ -175,6 +255,8 @@ pub fn run() {
                 config_dir,
                 local_base: app_local_base(),
                 server: Mutex::new(saved.clone()),
+                connect: ConnectWatch::default(),
+                browser_limit: RateLimit::new(),
             });
             app.manage(state.clone());
 
@@ -186,6 +268,9 @@ pub fn run() {
                 None => state.setup_url(&[]),
             };
             let nav_state = state.clone();
+            let nav_app = app.handle().clone();
+            let load_state = state.clone();
+            let window_state = state.clone();
             WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::External(initial))
                 .title("HDS")
                 .inner_size(1200.0, 800.0)
@@ -198,11 +283,44 @@ pub fn run() {
                             "hds-desktop: navigation to {} denied",
                             url.origin().ascii_serialization()
                         );
+                        external::open_in_browser(url, &nav_state.browser_limit);
+                        // While the saved server is still loading, a denied navigation is
+                        // most likely its redirect: tell the user instead of hanging.
+                        if nav_state.connect.finish_any() {
+                            let app = nav_app.clone();
+                            let state = nav_state.clone();
+                            let target = describe_target(url);
+                            tauri::async_runtime::spawn(async move {
+                                let server = state
+                                    .server()
+                                    .map(|s| origin_string(&s))
+                                    .unwrap_or_default();
+                                back_to_setup(
+                                    &app,
+                                    &state,
+                                    &[("error", "redirect"), ("to", &target), ("server", &server)],
+                                );
+                            });
+                        }
                     }
                     allowed
                 })
-                // Links that open a new window (target=_blank, window.open) are refused too.
-                .on_new_window(|_, _| NewWindowResponse::Deny)
+                // The server's page loaded: the attempt is over, the timeout must not fire.
+                .on_page_load(move |_, payload| {
+                    if payload.event() == PageLoadEvent::Finished
+                        && load_state
+                            .server()
+                            .is_some_and(|s| same_origin(payload.url(), &s))
+                    {
+                        load_state.connect.finish_any();
+                    }
+                })
+                // Links that open a new window (target=_blank, window.open) are refused
+                // inside the app; huggingface.co ones open in the system browser.
+                .on_new_window(move |url, _| {
+                    external::open_in_browser(&url, &window_state.browser_limit);
+                    NewWindowResponse::Deny
+                })
                 .build()?;
 
             if let Some(server) = saved {

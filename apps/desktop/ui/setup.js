@@ -37,6 +37,16 @@
     // The shell is already contacting the saved server and will navigate on its own.
     submit.disabled = true;
     show("info", "Connecting to " + params.get("connecting") + "...");
+  } else if (params.get("error") === "redirect") {
+    show(
+      "error",
+      "The server sent the app to a different address: " + (params.get("to") || "unknown") + ". Enter that address if you trust it."
+    );
+  } else if (params.get("error") === "timeout") {
+    show(
+      "error",
+      (server || "The server") + " did not answer in time. Check that it is the HDS server and that it is running, or enter a different address."
+    );
   } else if (params.get("error") === "unreachable") {
     show(
       "error",
