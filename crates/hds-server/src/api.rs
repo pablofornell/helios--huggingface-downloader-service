@@ -1,12 +1,14 @@
 //! HTTP API: error type, shared state, extractors and the router.
 //!
-//! Later route groups (jobs, settings, storage, events) add their routes to
-//! `protected` in [`router`]; everything there needs a session.
+//! Every route of `docs/api.md` is added to `protected` in [`router`]; everything
+//! there needs a session. The handlers of jobs, settings and storage live in
+//! [`crate::routes`], the event stream in [`crate::events`] and the web UI in
+//! [`crate::web`].
 
 use std::sync::Arc;
 
-use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{FromRequest, FromRequestParts, Query, Request, State};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -14,6 +16,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router, middleware};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio_util::sync::CancellationToken;
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use tracing::Level;
 
@@ -21,6 +24,10 @@ use crate::auth::{self, Auth};
 use crate::config::Config;
 use crate::db::{Db, DbError};
 use crate::hub::{HubClient, HubError, SearchPage, SearchParams, Sort};
+use crate::queue::Queue;
+use crate::storage::{Limits, Storage};
+use crate::web::{self, Assets};
+use crate::{events, routes};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -230,6 +237,20 @@ where
     }
 }
 
+/// A single path segment (a job id) whose rejection is an [`ApiError`].
+pub struct ApiPath(pub String);
+
+impl<S: Send + Sync> FromRequestParts<S> for ApiPath {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        Path::<String>::from_request_parts(parts, state)
+            .await
+            .map(|Path(v)| Self(v))
+            .map_err(|_: PathRejection| ApiError::not_found())
+    }
+}
+
 // ---- state and router ----
 
 #[derive(Clone)]
@@ -238,17 +259,43 @@ pub struct AppState {
     pub db: Db,
     pub hub: HubClient,
     pub auth: Arc<Auth>,
+    pub queue: Queue,
+    /// Cancelled when the server starts to stop: event streams end at once, so
+    /// that the graceful shutdown of the HTTP server does not wait for them.
+    pub shutdown: CancellationToken,
+    /// The web UI files.
+    pub assets: Arc<dyn Assets>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error("cannot set up the Hub client: {0}")]
+    Hub(#[from] HubError),
+    #[error("cannot start the download queue: {0}")]
+    Queue(#[from] DbError),
 }
 
 impl AppState {
-    pub fn new(config: Config, db: Db) -> Result<Self, HubError> {
+    /// Starts the download queue with the default limits on the allowed roots of
+    /// the configuration. Must run inside a tokio runtime.
+    pub fn new(config: Config, db: Db) -> Result<Self, StartError> {
+        let storage = Storage::new(config.allowed_roots.clone(), Limits::default(), None);
+        Self::with_storage(config, db, storage)
+    }
+
+    /// Like [`AppState::new`] with another storage (tests shorten its limits).
+    pub fn with_storage(config: Config, db: Db, storage: Storage) -> Result<Self, StartError> {
         let hub = HubClient::new(config.hf_base.clone(), config.hf_token.as_ref())?;
         let auth = Arc::new(Auth::new(&config.password));
+        let queue = Queue::start(db.clone(), hub.clone(), storage)?;
         Ok(Self {
             config: Arc::new(config),
             db,
             hub,
             auth,
+            queue,
+            shutdown: CancellationToken::new(),
+            assets: Arc::new(web::Embedded),
         })
     }
 }
@@ -260,6 +307,23 @@ pub fn router(state: AppState) -> Router {
         .route("/logout", post(auth::logout))
         .route("/models", get(models))
         .route("/model", get(model))
+        .route("/jobs", get(routes::list_jobs).post(routes::create_job))
+        .route(
+            "/jobs/{id}",
+            get(routes::get_job).delete(routes::delete_job),
+        )
+        .route("/jobs/{id}/pause", post(routes::pause_job))
+        .route("/jobs/{id}/resume", post(routes::resume_job))
+        .route("/jobs/{id}/retry", post(routes::retry_job))
+        .route("/jobs/{id}/cancel", post(routes::cancel_job))
+        .route(
+            "/settings",
+            get(routes::get_settings).put(routes::put_settings),
+        )
+        .route("/storage", get(routes::get_storage))
+        .route("/storage/test", post(routes::test_storage))
+        .route("/storage/initialize", post(routes::initialize_storage))
+        .route("/events", get(events::events))
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -271,10 +335,14 @@ pub fn router(state: AppState) -> Router {
         .route("/login", post(auth::login))
         .merge(protected)
         .method_not_allowed_fallback(not_found)
-        .layer(middleware::from_fn(auth::guard));
+        .layer(middleware::from_fn(auth::guard))
+        // Outermost, so that errors of the guard and the session check get it too.
+        .layer(middleware::map_response(web::no_store));
 
     Router::new()
         .nest("/api", api)
+        .fallback(web::serve)
+        .layer(middleware::map_response(web::security_headers))
         .layer(
             // Method and URI only; headers (cookies, tokens) are never logged.
             TraceLayer::new_for_http()

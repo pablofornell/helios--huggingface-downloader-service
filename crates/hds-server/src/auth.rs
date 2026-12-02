@@ -100,6 +100,12 @@ impl Auth {
         }
     }
 
+    /// Whether the session still exists and has not expired. Event streams ask this.
+    pub(crate) fn is_active(&self, key: SessionKey, now: Instant) -> bool {
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.get(&key.0).is_some_and(|expires| *expires > now)
+    }
+
     fn revoke(&self, key: SessionKey) {
         self.sessions
             .lock()

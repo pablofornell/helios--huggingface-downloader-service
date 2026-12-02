@@ -25,7 +25,7 @@ use crate::storage::{Space, Storage, StorageError, check_repo_path, lock};
 
 const EVENT_BUFFER: usize = 256;
 /// Upper bound for the `parallel_files` setting.
-pub const MAX_PARALLEL_FILES: u32 = 16;
+pub const MAX_PARALLEL_FILES: u32 = 8;
 /// Pause between looks at storage threads that are still running.
 const BUSY_POLL: Duration = Duration::from_millis(100);
 const CLEANUP_RETRY: Duration = Duration::from_secs(30);

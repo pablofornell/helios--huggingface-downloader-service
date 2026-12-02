@@ -7,8 +7,6 @@ use std::time::Duration;
 use hds_server::api::{self, AppState};
 use hds_server::config::Config;
 use hds_server::db::Db;
-use hds_server::queue::Queue;
-use hds_server::storage::{Limits, Storage};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
@@ -70,15 +68,14 @@ async fn run() -> Result<(), String> {
         api::VERSION
     );
     let state = AppState::new(config, db).map_err(|e| e.to_string())?;
-    let storage = Storage::new(state.config.allowed_roots.clone(), Limits::default(), None);
-    let queue = Queue::start(state.db.clone(), state.hub.clone(), storage)
-        .map_err(|e| format!("cannot start the download queue: {e}"))?;
+    let queue = state.queue.clone();
+    // Cancelled first: event streams end, then the server and the queue stop.
+    let stop = state.shutdown.clone();
     let app = api::router(state).into_make_service_with_connect_info::<SocketAddr>();
 
     let listener = TcpListener::bind(bind)
         .await
         .map_err(|e| format!("cannot listen on {bind}: {e}"))?;
-    let stop = tokio_util::sync::CancellationToken::new();
     let server = axum::serve(listener, app)
         .with_graceful_shutdown(stop.clone().cancelled_owned())
         .into_future();

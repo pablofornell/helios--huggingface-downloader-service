@@ -1,0 +1,188 @@
+//! Handlers of the jobs, settings and storage routes. They only translate
+//! between HTTP and the [`Queue`] and [`Storage`](crate::storage::Storage).
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+
+use crate::api::{ApiError, ApiJson, ApiPath, AppState, ErrorCode, VERSION};
+use crate::queue::{CreateJob, Job, MAX_PARALLEL_FILES, StorageStatus};
+use crate::storage::StorageTest;
+
+// ---- jobs ----
+
+#[derive(Serialize)]
+pub struct JobList {
+    jobs: Vec<Job>,
+}
+
+pub async fn list_jobs(State(state): State<AppState>) -> Result<Json<JobList>, ApiError> {
+    Ok(Json(JobList {
+        jobs: state.queue.list()?,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateJobBody {
+    model_id: String,
+    revision: Option<String>,
+    /// `null` or absent means all files.
+    files: Option<Vec<String>>,
+}
+
+pub async fn create_job(
+    State(state): State<AppState>,
+    ApiJson(body): ApiJson<CreateJobBody>,
+) -> Result<Response, ApiError> {
+    let request = CreateJob {
+        model_id: body.model_id,
+        revision: body
+            .revision
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| "main".to_owned()),
+        files: body.files,
+    };
+    let detail = state.queue.create(request).await?;
+    Ok((StatusCode::CREATED, Json(detail)).into_response())
+}
+
+pub async fn get_job(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath,
+) -> Result<Response, ApiError> {
+    Ok(Json(state.queue.get(&id)?).into_response())
+}
+
+pub async fn pause_job(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath,
+) -> Result<Json<Job>, ApiError> {
+    Ok(Json(state.queue.pause(&id)?))
+}
+
+pub async fn resume_job(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath,
+) -> Result<Json<Job>, ApiError> {
+    Ok(Json(state.queue.resume(&id)?))
+}
+
+pub async fn retry_job(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath,
+) -> Result<Json<Job>, ApiError> {
+    Ok(Json(state.queue.retry(&id)?))
+}
+
+pub async fn cancel_job(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath,
+) -> Result<Json<Job>, ApiError> {
+    Ok(Json(state.queue.cancel(&id)?))
+}
+
+pub async fn delete_job(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath,
+) -> Result<StatusCode, ApiError> {
+    state.queue.delete(&id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- settings ----
+
+#[derive(Serialize)]
+pub struct Settings {
+    download_path: Option<String>,
+    parallel_files: u32,
+    hf_token_set: bool,
+    allowed_roots: Vec<String>,
+    version: &'static str,
+}
+
+fn settings(state: &AppState) -> Result<Settings, ApiError> {
+    Ok(Settings {
+        download_path: state.db.download_path()?,
+        parallel_files: state.db.parallel_files()?.clamp(1, MAX_PARALLEL_FILES),
+        hf_token_set: state.config.hf_token.is_some(),
+        allowed_roots: state
+            .config
+            .allowed_roots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        version: VERSION,
+    })
+}
+
+pub async fn get_settings(State(state): State<AppState>) -> Result<Json<Settings>, ApiError> {
+    Ok(Json(settings(&state)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsBody {
+    download_path: Option<String>,
+    /// Wide on purpose: -1 and 99 get the range message, not a type error.
+    parallel_files: Option<i64>,
+}
+
+/// Everything is checked before anything is saved.
+pub async fn put_settings(
+    State(state): State<AppState>,
+    ApiJson(body): ApiJson<SettingsBody>,
+) -> Result<Json<Settings>, ApiError> {
+    let parallel = match body.parallel_files {
+        None => None,
+        Some(n) => match u32::try_from(n) {
+            Ok(n) if (1..=MAX_PARALLEL_FILES).contains(&n) => Some(n),
+            _ => {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("parallel_files must be between 1 and {MAX_PARALLEL_FILES}."),
+                ));
+            }
+        },
+    };
+    let path = match &body.download_path {
+        None => None,
+        Some(raw) => Some(state.queue.storage_ops().check_root(raw).await?),
+    };
+    state.db.set_settings(path.as_deref(), parallel)?;
+    if path.is_some() {
+        state.queue.refresh_storage().await;
+    }
+    Ok(Json(settings(&state)?))
+}
+
+// ---- storage ----
+
+pub async fn get_storage(State(state): State<AppState>) -> Json<StorageStatus> {
+    Json(state.queue.storage())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathBody {
+    path: String,
+}
+
+pub async fn test_storage(
+    State(state): State<AppState>,
+    ApiJson(body): ApiJson<PathBody>,
+) -> Result<Json<StorageTest>, ApiError> {
+    Ok(Json(state.queue.storage_ops().test(&body.path).await?))
+}
+
+pub async fn initialize_storage(
+    State(state): State<AppState>,
+    ApiJson(body): ApiJson<PathBody>,
+) -> Result<Json<StorageTest>, ApiError> {
+    let result = state.queue.storage_ops().initialize(&body.path).await?;
+    // The configured folder may be this one: show its new state at once.
+    state.queue.refresh_storage().await;
+    Ok(Json(result))
+}

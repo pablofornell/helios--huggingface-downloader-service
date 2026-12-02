@@ -2,7 +2,9 @@
 
 JSON uses snake_case. Times are RFC 3339 UTC strings. Sizes are bytes (integers below 2^53).
 Except `POST /api/login` and `GET /api/health`, every `/api/*` route needs the session cookie
-(`hds_session`, HttpOnly, SameSite=Strict), else `401 unauthorized`.
+(`hds_session`, HttpOnly, SameSite=Strict), else `401 unauthorized`. A route with a method that
+it does not have, and an unknown `/api/*` path, give `404 not_found`. Every `/api/*` answer has
+`Cache-Control: no-store`.
 
 Every non-GET request needs `Content-Type: application/json` (send `{}` when there is no body),
 else `415 unsupported_media_type`. A foreign `Origin` (host:port differs from `Host`) or a
@@ -69,9 +71,9 @@ Optional `task` (Hub pipeline tag) and `library` (Hub tag, for example `gguf`, `
 `JobDetail` = `Job` + `"files":[{"path":"a","size":10,"done_bytes":5,"state":"pending|downloading|verifying|done|skipped|failed","error":null}]` (`error` as a string).
 
 - `GET /api/jobs` -> `{"jobs":[Job]}` newest first.
-- `POST /api/jobs` `{"model_id":"org/name","revision":"main","files":["a"]}` -> 201 `JobDetail`. `files` null/absent = all. Unknown or empty list -> 400. Same model and destination unfinished -> 409 `duplicate_job`. No configured download path -> 409 `not_initialized`.
+- `POST /api/jobs` `{"model_id":"org/name","revision":"main","files":["a"]}` -> 201 `JobDetail`. `files` null/absent = all. Unknown or empty list -> 400. Same model and destination unfinished -> 409 `duplicate_job`; a failed job counts as unfinished, so delete or cancel it first. No configured download path -> 409 `not_initialized`.
 - `GET /api/jobs/{id}` -> `JobDetail`
-- `POST /api/jobs/{id}/pause` (queued, running) · `resume` (paused) · `retry` (failed) · `cancel` (queued, running, paused, failed) -> 200 `Job`; otherwise 409 `invalid_state`.
+- `POST /api/jobs/{id}/pause` (queued, running) · `resume` (paused) · `retry` (failed) · `cancel` (queued, running, paused, failed) -> 200 `Job`; otherwise 409 `invalid_state`. `cancel` deletes the partial files of that job (its temporary folder, in the background). Files that were already complete stay in the model folder.
 - `DELETE /api/jobs/{id}` (done, failed, cancelled) -> 204; model files stay. A failed job's temporary folder is removed.
 
 ## Settings and storage
@@ -84,15 +86,16 @@ Optional `task` (Hub pipeline tag) and `library` (Hub tag, for example `gguf`, `
 
 `download_path` is null until the first configuration.
 `PUT /api/settings` `{"download_path":"/mnt/models","parallel_files":3}` (both optional) -> same shape.
+`parallel_files` is 1 to 8, else 400 `invalid_request`. Everything is checked before anything is saved: one bad field changes nothing.
 The path must be absolute, below an allowed root, and initialized (else 409 `not_initialized`). It affects new jobs only.
 
 `POST /api/storage/test` `{"path":"/mnt/models"}` -> 200
 
 ```json
-{"path":"/mnt/models","exists":true,"writable":true,"initialized":false,"filesystem":"nfs4","is_network":true,"free_bytes":1,"total_bytes":2,"message":null}
+{"path":"/mnt/models","exists":true,"writable":true,"initialized":false,"filesystem":"nfs","is_network":true,"free_bytes":1,"total_bytes":2,"message":null}
 ```
 
-`filesystem`, `free_bytes`, `total_bytes` may be null. A failed write test gives `writable:false` with `message`.
+`filesystem` is a short name such as `nfs` (NFS 3 and 4 both), `cifs`, `ext4` or `tmpfs`. `filesystem`, `free_bytes`, `total_bytes` may be null. A failed write test gives `writable:false` with `message`.
 `POST /api/storage/initialize` `{"path":"/mnt/models"}` -> same shape, `initialized:true`. The folder must exist; it is never created.
 `GET /api/storage` -> `{"state":"ok|not_configured|not_initialized|unavailable|stalled","path":null,"free_bytes":null,"total_bytes":null,"reserve_bytes":5368709120,"message":null}`
 
@@ -104,3 +107,9 @@ The path must be absolute, below an allowed root, and initialized (else 409 `not
 - `event: job` `<JobDetail>` — job created or changed.
 - `event: job_removed` `{"id":"uuid"}`
 - `event: storage` `<GET /api/storage>`
+
+The stream ends when the session ends (logout or expiry) and when the server stops. The answer has `Cache-Control: no-store` and `X-Accel-Buffering: no`.
+
+## Web interface
+
+Every path outside `/api` is a file of the web interface, served from the binary: `/` is `index.html`, other paths must name a real file, else `404` (the interface uses a hash router). `/assets/*` is cached for a year (`immutable`), other files are revalidated. Every response has a strict `Content-Security-Policy` and the headers `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`.

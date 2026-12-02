@@ -388,6 +388,26 @@ impl Db {
         self.put_setting(KEY_DOWNLOAD_PATH, path)
     }
 
+    /// Saves the given settings in one transaction: all or none.
+    pub fn set_settings(
+        &self,
+        download_path: Option<&str>,
+        parallel_files: Option<u32>,
+    ) -> Result<(), DbError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let sql = "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                   ON CONFLICT (key) DO UPDATE SET value = excluded.value";
+        if let Some(path) = download_path {
+            tx.execute(sql, params![KEY_DOWNLOAD_PATH, path])?;
+        }
+        if let Some(n) = parallel_files {
+            tx.execute(sql, params![KEY_PARALLEL_FILES, n.to_string()])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn parallel_files(&self) -> Result<u32, DbError> {
         Ok(self
             .get_setting(KEY_PARALLEL_FILES)?
