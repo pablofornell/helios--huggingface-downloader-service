@@ -23,11 +23,12 @@ async fn downloads_a_real_model() {
     let base = url::Url::parse("https://huggingface.co").unwrap();
     let hub = HubClient::new(base, None).unwrap();
     let storage = Storage::new(vec![dir.path().to_owned()], Limits::default(), None);
-    let queue = Queue::start(db, hub.clone(), storage).unwrap();
+    let queue = Queue::start(db, hub.clone(), storage, &tokio::runtime::Handle::current()).unwrap();
     let id = queue
         .create(CreateJob {
             model_id: model.to_owned(),
             revision: "main".to_owned(),
+            commit: None,
             files: None,
         })
         .await

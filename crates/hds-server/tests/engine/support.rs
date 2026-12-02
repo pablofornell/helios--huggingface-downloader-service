@@ -16,7 +16,7 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream;
 use hds_server::config::Secret;
-use hds_server::db::{Db, JobState};
+use hds_server::db::{Db, DbHook, JobState};
 use hds_server::hub::HubClient;
 use hds_server::queue::{CreateJob, JobDetail, Queue};
 use hds_server::storage::{FsHook, FsOp, Limits, MARKER, Storage};
@@ -24,6 +24,7 @@ use serde_json::json;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
+use tokio::runtime::Handle;
 
 pub const TOKEN: &str = "hf_engine_token";
 pub const SIGNATURE: &str = "sig=TOP-SECRET-SIGNATURE";
@@ -75,7 +76,11 @@ pub struct Seen {
 
 #[derive(Default)]
 struct NetState {
-    files: HashMap<String, Vec<FakeFile>>,
+    /// Commits of each model with their files; the last one is `main`.
+    models: HashMap<String, Vec<(String, Vec<FakeFile>)>>,
+    /// The Hub claims this commit, whatever was asked for.
+    claimed_commit: Option<String>,
+    info_seen: Vec<String>,
     once: HashMap<String, VecDeque<Reply>>,
     always: HashMap<String, Reply>,
     hub_once: HashMap<String, VecDeque<Reply>>,
@@ -91,6 +96,17 @@ pub struct Net {
     /// File downloads in progress at the CDN, and the most there ever were.
     pub active: Arc<AtomicUsize>,
     pub peak: Arc<AtomicUsize>,
+}
+
+impl NetState {
+    /// The commit that a revision means, with its files.
+    fn at(&self, id: &str, revision: &str) -> Option<&(String, Vec<FakeFile>)> {
+        let commits = self.models.get(id)?;
+        match revision {
+            "main" => commits.last(),
+            _ => commits.iter().find(|(commit, _)| commit == revision),
+        }
+    }
 }
 
 impl Net {
@@ -113,7 +129,25 @@ impl Net {
 
     pub fn set_model(&self, id: &str, files: &[FakeFile]) {
         let mut s = self.state.lock().unwrap();
-        s.files.insert(id.to_owned(), files.to_vec());
+        let commits = vec![(COMMIT.to_owned(), files.to_vec())];
+        s.models.insert(id.to_owned(), commits);
+    }
+
+    /// A new commit of a model; `main` moves to it and the old commits stay.
+    pub fn push_commit(&self, id: &str, commit: &str, files: &[FakeFile]) {
+        let mut s = self.state.lock().unwrap();
+        let commits = s.models.get_mut(id).unwrap();
+        commits.push((commit.to_owned(), files.to_vec()));
+    }
+
+    /// The Hub answers every info request with this commit hash.
+    pub fn claim_commit(&self, commit: &str) {
+        self.state.lock().unwrap().claimed_commit = Some(commit.to_owned());
+    }
+
+    /// The revisions of all info requests, in order.
+    pub fn info_seen(&self) -> Vec<String> {
+        self.state.lock().unwrap().info_seen.clone()
     }
 
     /// The next CDN requests for this file get these replies, then the normal one.
@@ -193,10 +227,11 @@ pub fn blob_sha1(data: &[u8]) -> String {
 async fn hub_handler(State(net): State<Net>, uri: Uri, headers: HeaderMap) -> Response {
     let path = uri.path().to_owned();
     if let Some(rest) = path.strip_prefix("/api/models/")
-        && let Some((id, _)) = rest.split_once("/revision/")
+        && let Some((id, revision)) = rest.split_once("/revision/")
     {
-        let state = net.state.lock().unwrap();
-        let Some(files) = state.files.get(id) else {
+        let mut state = net.state.lock().unwrap();
+        state.info_seen.push(revision.to_owned());
+        let Some((commit, files)) = state.at(id, revision) else {
             return StatusCode::NOT_FOUND.into_response();
         };
         let siblings: Vec<_> = files
@@ -213,15 +248,17 @@ async fn hub_handler(State(net): State<Net>, uri: Uri, headers: HeaderMap) -> Re
                 v
             })
             .collect();
-        let body = json!({"id": id, "sha": COMMIT, "siblings": siblings}).to_string();
+        let sha = state.claimed_commit.as_ref().unwrap_or(commit);
+        let body = json!({"id": id, "sha": sha, "siblings": siblings}).to_string();
         return ([("content-type", "application/json")], body).into_response();
     }
     let Some((id, rest)) = path[1..].split_once("/resolve/") else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let (revision, file) = rest.split_once('/').unwrap();
-    assert_eq!(revision, COMMIT, "downloads must use the pinned commit");
     let mut state = net.state.lock().unwrap();
+    let known = state.at(id, revision).is_some_and(|(c, _)| c == revision);
+    assert!(known, "downloads must use a pinned commit, not {revision}");
     state.hub_seen.push(Seen {
         path: file.to_owned(),
         range: header(&headers, RANGE),
@@ -235,7 +272,7 @@ async fn hub_handler(State(net): State<Net>, uri: Uri, headers: HeaderMap) -> Re
         Some(Reply::DeadCdn) => "127.0.0.1:1".to_owned(),
         _ => net.cdn.to_string(),
     };
-    let target = format!("http://{cdn}/blob/{id}/{file}?{SIGNATURE}");
+    let target = format!("http://{cdn}/blob/{revision}/{id}/{file}?{SIGNATURE}");
     (StatusCode::FOUND, [(LOCATION, target)]).into_response()
 }
 
@@ -289,7 +326,8 @@ fn body(pieces: Pieces) -> Body {
 
 async fn cdn_handler(State(net): State<Net>, uri: Uri, headers: HeaderMap) -> Response {
     let path = uri.path().strip_prefix("/blob/").unwrap().to_owned();
-    let mut segments = path.splitn(3, '/');
+    let mut segments = path.splitn(4, '/');
+    let commit = segments.next().unwrap();
     let id = format!("{}/{}", segments.next().unwrap(), segments.next().unwrap());
     let file = segments.next().unwrap().to_owned();
     let range = header(&headers, RANGE);
@@ -300,12 +338,8 @@ async fn cdn_handler(State(net): State<Net>, uri: Uri, headers: HeaderMap) -> Re
             range: range.clone(),
             authorization: header(&headers, AUTHORIZATION),
         });
-        let data = state.files[&id]
-            .iter()
-            .find(|f| f.path == file)
-            .unwrap()
-            .data
-            .clone();
+        let (_, files) = state.at(&id, commit).unwrap();
+        let data = files.iter().find(|f| f.path == file).unwrap().data.clone();
         let scripted = state.once.get_mut(&file).and_then(VecDeque::pop_front);
         let reply = scripted
             .or_else(|| state.always.get(&file).cloned())
@@ -404,11 +438,14 @@ impl Faults {
 
     fn call(&self, op: FsOp, path: &str) -> io::Result<()> {
         let mut hang = self.inner.hang.lock().unwrap();
-        self.inner.waiting.fetch_add(1, Ordering::SeqCst);
-        while hang.contains(&op) {
-            hang = self.inner.released.wait(hang).unwrap();
+        if hang.contains(&op) {
+            // Counted only here: a call that does not hang was never waiting.
+            self.inner.waiting.fetch_add(1, Ordering::SeqCst);
+            while hang.contains(&op) {
+                hang = self.inner.released.wait(hang).unwrap();
+            }
+            self.inner.waiting.fetch_sub(1, Ordering::SeqCst);
         }
-        self.inner.waiting.fetch_sub(1, Ordering::SeqCst);
         drop(hang);
         self.inner.calls.lock().unwrap().push((op, path.to_owned()));
         match self
@@ -448,9 +485,55 @@ impl Faults {
         self.inner.waiting.load(Ordering::SeqCst)
     }
 
+    /// Calls of this kind for one path.
+    pub fn count_at(&self, op: FsOp, path: &str) -> usize {
+        let calls = self.inner.calls.lock().unwrap();
+        calls.iter().filter(|(o, p)| *o == op && p == path).count()
+    }
+
     pub fn count(&self, op: FsOp) -> usize {
         let calls = self.inner.calls.lock().unwrap();
         calls.iter().filter(|(o, _)| *o == op).count()
+    }
+}
+
+// ---- slow database ----
+
+/// Makes every database call hang, with the database locked.
+#[derive(Clone, Default)]
+pub struct DbGate {
+    inner: Arc<(Mutex<bool>, Condvar)>,
+    waiting: Arc<AtomicUsize>,
+}
+
+impl DbGate {
+    pub fn hook(&self) -> DbHook {
+        let me = self.clone();
+        Arc::new(move || {
+            let (hung, released) = &*me.inner;
+            let guard = hung.lock().unwrap();
+            if *guard {
+                me.waiting.fetch_add(1, Ordering::SeqCst);
+                // Bounded, so that a test which blocks itself fails and does not hang.
+                let limit = Duration::from_secs(20);
+                drop(released.wait_timeout_while(guard, limit, |h| *h).unwrap());
+                me.waiting.fetch_sub(1, Ordering::SeqCst);
+            }
+        })
+    }
+
+    pub fn hang(&self) {
+        *self.inner.0.lock().unwrap() = true;
+    }
+
+    pub fn release(&self) {
+        *self.inner.0.lock().unwrap() = false;
+        self.inner.1.notify_all();
+    }
+
+    /// Calls that hang inside the database (others wait for its lock).
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
     }
 }
 
@@ -483,6 +566,7 @@ pub struct Engine {
     pub db: Db,
     pub queue: Queue,
     pub faults: Faults,
+    pub gate: DbGate,
     /// Allowed root; holds `models` (the download root) and `outside`.
     pub dir: tempfile::TempDir,
     pub limits: Limits,
@@ -513,22 +597,29 @@ impl Engine {
     }
 
     pub async fn start_with(files: &[FakeFile], limits: Limits) -> Self {
+        Self::start_on(files, limits, &Handle::current()).await
+    }
+
+    /// Runs the engine on another runtime than the test.
+    pub async fn start_on(files: &[FakeFile], limits: Limits, engine: &Handle) -> Self {
         let net = Net::start().await;
         net.set_model(MODEL, files);
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("models")).unwrap();
-        let db = Db::open(&dir.path().join("hds.db")).unwrap();
+        let gate = DbGate::default();
+        let db = Db::open_with(&dir.path().join("hds.db"), Some(gate.hook())).unwrap();
         db.set_download_path(dir.path().join("models").to_str().unwrap())
             .unwrap();
         db.set_parallel_files(3).unwrap();
         std::fs::write(dir.path().join("models").join(MARKER), "x").unwrap();
         let faults = Faults::default();
-        let queue = start_queue(&net, &db, &dir, &limits, &faults);
+        let queue = start_queue(&net, &db, &dir, &limits, &faults, engine);
         Self {
             net,
             db,
             queue,
             faults,
+            gate,
             dir,
             limits,
         }
@@ -541,7 +632,14 @@ impl Engine {
     }
 
     pub fn start_again(&mut self) {
-        self.queue = start_queue(&self.net, &self.db, &self.dir, &self.limits, &self.faults);
+        self.queue = start_queue(
+            &self.net,
+            &self.db,
+            &self.dir,
+            &self.limits,
+            &self.faults,
+            &Handle::current(),
+        );
     }
 
     pub fn root(&self) -> PathBuf {
@@ -635,6 +733,7 @@ fn start_queue(
     dir: &tempfile::TempDir,
     limits: &Limits,
     faults: &Faults,
+    engine: &Handle,
 ) -> Queue {
     let hub = HubClient::new(
         url::Url::parse(&format!("http://{}", net.hub)).unwrap(),
@@ -646,13 +745,14 @@ fn start_queue(
         limits.clone(),
         Some(faults.hook()),
     );
-    Queue::start(db.clone(), hub, storage).unwrap()
+    Queue::start(db.clone(), hub, storage, engine).unwrap()
 }
 
 pub fn request(model: &str, files: Option<&[&str]>) -> CreateJob {
     CreateJob {
         model_id: model.to_owned(),
         revision: "main".to_owned(),
+        commit: None,
         files: files.map(|l| l.iter().map(|s| (*s).to_owned()).collect()),
     }
 }

@@ -119,7 +119,9 @@ async fn no_download_folder_and_duplicates() {
     )
     .unwrap();
     let storage = hds_server::storage::Storage::new(vec!["/nope".into()], limits(), None);
-    let queue = hds_server::queue::Queue::start(db, hub, storage).unwrap();
+    let queue =
+        hds_server::queue::Queue::start(db, hub, storage, &tokio::runtime::Handle::current())
+            .unwrap();
     let err = queue.create(request(MODEL, None)).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::NotInitialized);
 }
@@ -375,6 +377,28 @@ async fn existing_different_file_is_replaced_only_at_the_end() {
 }
 
 // ---- Hub answers ----
+
+#[tokio::test]
+async fn a_file_is_done_only_after_its_folder_was_synced() {
+    use hds_server::storage::FsOp;
+    let files = one_file();
+    let e = Engine::start(&files).await;
+    e.faults.fail(FsOp::SyncDir, 5);
+    let id = e.create().await;
+    // The file was moved, but its name may still get lost. Each further run finds
+    // the complete file, and must not take it for done either.
+    eventually("three tries", || e.faults.count(FsOp::SyncDir) >= 3).await;
+    assert!(e.final_path("big.bin").exists());
+    let d = e.queue.get(&id).unwrap();
+    assert!(matches!(
+        d.job.row.state,
+        JobState::Queued | JobState::Running
+    ));
+    assert_eq!(d.job.row.files_done, 0);
+    e.faults.heal();
+    e.wait(&id, JobState::Done).await;
+    e.assert_files(&files);
+}
 
 #[tokio::test]
 async fn rate_limit_waits_without_using_attempts() {

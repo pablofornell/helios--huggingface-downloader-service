@@ -3,10 +3,18 @@
 //! One connection behind a mutex. Every method locks, runs and unlocks before
 //! returning, so the lock can never be held across an `.await`. The database
 //! must live on local disk (WAL does not work over NFS).
+//!
+//! Any method can block for seconds on a busy disk: never call one on an async
+//! thread that serves requests (see `Queue::run`).
+//!
+//! A commit does not wait for the disk (`synchronous = NORMAL`). A power cut can
+//! lose the last changes, always from the end, never in the middle. What was lost
+//! must not matter for the files: see [`Db::set_job_state`].
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use rusqlite::config::DbConfig;
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
@@ -329,30 +337,48 @@ fn is_unfinished_violation(e: &rusqlite::Error) -> bool {
     )
 }
 
+/// Runs inside every database call, while the database is locked. May block, like
+/// a slow disk.
+pub type DbHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Shared database handle. Clone it freely.
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    hook: Option<DbHook>,
 }
 
 impl Db {
     /// Opens (creating if needed) the database and migrates it to the latest schema.
     pub fn open(path: &Path) -> Result<Self, DbError> {
+        Self::open_with(path, None)
+    }
+
+    /// Like [`Db::open`], with a hook for tests.
+    pub fn open_with(path: &Path, hook: Option<DbHook>) -> Result<Self, DbError> {
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", true)?;
         // journal_mode returns a row, so it cannot go through execute.
         conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Closing must not wait for the disk: the next start reads the WAL.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         migrate(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            hook,
         })
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
         // A panic while holding the lock leaves SQLite itself consistent
         // (open transactions roll back on drop), so carry on.
-        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(hook) = &self.hook {
+            hook();
+        }
+        conn
     }
 
     pub fn schema_version(&self) -> Result<u32, DbError> {
@@ -534,14 +560,34 @@ impl Db {
     /// otherwise. Wait reason and error are replaced by those in `change`.
     /// Done and cancelled jobs get their temporary folder scheduled for removal
     /// in the same transaction.
+    ///
+    /// The change to running waits for the disk, and makes everything before it
+    /// safe too. So when a job writes its first file, a power cut can no longer
+    /// bring back an older job for the same folder, which would take the files of
+    /// the new job for its own finished ones.
     pub fn set_job_state(
         &self,
         id: &str,
         from: &[JobState],
         change: &StateChange,
     ) -> Result<bool, DbError> {
-        let to = change.to;
         let mut conn = self.lock();
+        if change.to != JobState::Running {
+            return Self::change_state(&mut conn, id, from, change);
+        }
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        let result = Self::change_state(&mut conn, id, from, change);
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        result
+    }
+
+    fn change_state(
+        conn: &mut Connection,
+        id: &str,
+        from: &[JobState],
+        change: &StateChange,
+    ) -> Result<bool, DbError> {
+        let to = change.to;
         let tx = conn.transaction()?;
         let current: Option<JobState> = tx
             .query_row("SELECT state FROM jobs WHERE id = ?1", [id], |r| r.get(0))
@@ -755,6 +801,79 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("hds.db")).unwrap();
         (dir, db)
+    }
+
+    fn pragma(db: &Db, name: &str) -> i64 {
+        db.lock()
+            .pragma_query_value(None, name, |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn commits_do_not_wait_for_the_disk() {
+        let (_dir, db) = open_temp();
+        let mode: String = db
+            .lock()
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        assert_eq!(pragma(&db, "synchronous"), 1); // NORMAL
+    }
+
+    #[test]
+    fn only_the_change_to_running_waits_for_the_disk() {
+        let (_dir, db) = open_temp();
+        // Records the mode in which each change of a job is made.
+        db.lock()
+            .execute_batch(
+                "CREATE TEMP TABLE seen (state TEXT, mode INTEGER);
+                 CREATE TEMP TRIGGER watch AFTER UPDATE OF state ON jobs BEGIN
+                     INSERT INTO seen SELECT NEW.state, synchronous FROM pragma_synchronous;
+                 END;",
+            )
+            .unwrap();
+        db.insert_job(&job("a", "org/m", "/r")).unwrap();
+        let change = |from, to| {
+            db.set_job_state("a", &[from], &StateChange::to(to))
+                .unwrap();
+        };
+        change(JobState::Queued, JobState::Running);
+        change(JobState::Running, JobState::Paused);
+        change(JobState::Paused, JobState::Queued);
+        // A change that is refused leaves the mode as it was, too.
+        change(JobState::Paused, JobState::Running);
+        assert_eq!(pragma(&db, "synchronous"), 1);
+        change(JobState::Queued, JobState::Running);
+        change(JobState::Running, JobState::Done);
+        let conn = db.lock();
+        let mut stmt = conn.prepare("SELECT state, mode FROM seen").unwrap();
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let seen: Vec<(String, i64)> = rows.map(Result::unwrap).collect();
+        let expected = [
+            ("running", 2), // FULL
+            ("paused", 1),
+            ("queued", 1),
+            ("running", 2),
+            ("done", 1),
+        ];
+        assert_eq!(seen, expected.map(|(s, m)| (s.to_owned(), m)));
+    }
+
+    #[test]
+    fn closing_leaves_the_work_for_the_disk_to_the_next_start() {
+        let (dir, db) = open_temp();
+        db.insert_job(&job("a", "org/m", "/r")).unwrap();
+        let main = std::fs::read(dir.path().join("hds.db")).unwrap();
+        drop(db);
+        assert_eq!(std::fs::read(dir.path().join("hds.db")).unwrap(), main);
+        assert!(
+            std::fs::metadata(dir.path().join("hds.db-wal"))
+                .unwrap()
+                .len()
+                > 0
+        );
+        let db = Db::open(&dir.path().join("hds.db")).unwrap();
+        assert!(db.get_job("a").unwrap().is_some());
     }
 
     fn file(path: &str, size: i64) -> NewFile {

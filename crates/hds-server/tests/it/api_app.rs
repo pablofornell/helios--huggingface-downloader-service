@@ -12,9 +12,10 @@ use hds_server::storage::{MARKER, Storage};
 use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
-use crate::support::{Faults, MODEL, Net, limits, one_file};
+use crate::support::{DbGate, Faults, MODEL, Net, limits, one_file};
 
 pub const PASSWORD: &str = "api-password";
 
@@ -22,11 +23,15 @@ pub const PASSWORD: &str = "api-password";
 pub struct Options {
     pub no_token: bool,
     pub session_ttl: Option<Duration>,
+    pub ping_interval: Option<Duration>,
+    /// Runs the engine on another runtime than the server.
+    pub engine: Option<Handle>,
 }
 
 pub struct Api {
     pub net: Net,
     pub faults: Faults,
+    pub gate: DbGate,
     pub state: AppState,
     pub addr: SocketAddr,
     pub client: reqwest::Client,
@@ -55,10 +60,20 @@ impl Api {
             _ => None,
         })
         .unwrap();
-        let db = Db::open(&dir.path().join("hds.db")).unwrap();
+        let gate = DbGate::default();
+        let db = Db::open_with(&dir.path().join("hds.db"), Some(gate.hook())).unwrap();
         let faults = Faults::default();
         let storage = Storage::new(config.allowed_roots.clone(), limits(), Some(faults.hook()));
-        let mut state = AppState::with_storage(config, db, storage).unwrap();
+        let mut state = AppState::with_storage(
+            config,
+            db,
+            storage,
+            &options.engine.unwrap_or_else(Handle::current),
+        )
+        .unwrap();
+        if let Some(interval) = options.ping_interval {
+            state.ping_interval = interval;
+        }
         if let Some(ttl) = options.session_ttl {
             state.auth =
                 std::sync::Arc::new(Auth::new(&state.config.password).with_session_ttl(ttl));
@@ -76,6 +91,7 @@ impl Api {
         let mut api = Self {
             net,
             faults,
+            gate,
             state,
             addr,
             client: reqwest::Client::builder()

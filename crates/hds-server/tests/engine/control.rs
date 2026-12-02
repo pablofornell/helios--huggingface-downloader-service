@@ -294,6 +294,117 @@ async fn pause_resume_cancel_races() {
     }
 }
 
+/// Callers on real threads, at moments that no single thread can produce.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn pause_resume_cancel_races_on_many_threads() {
+    let files: Vec<_> = (0..6)
+        .map(|i| file(&format!("f{i}"), data(30_000, i), true))
+        .collect();
+    let e = Engine::start(&files).await;
+    for f in &files {
+        e.net
+            .always(&f.path, Reply::Slow(1500, Duration::from_millis(1)));
+    }
+    for round in 0..12u64 {
+        let id = e.create().await;
+        let tasks: Vec<_> = (0..6u64)
+            .map(|t| {
+                let (q, id) = (e.queue.clone(), id.clone());
+                tokio::spawn(async move {
+                    for n in 0..20 {
+                        let _ = if (t + n) % 2 == 0 {
+                            q.pause(&id)
+                        } else {
+                            q.resume(&id)
+                        };
+                        let micros = (round * 137 + t * 331 + n * 53) % 4000;
+                        tokio::time::sleep(Duration::from_micros(micros)).await;
+                    }
+                    // Some rounds end with a cancel, half of them while others still act.
+                    if t == 5 && round % 3 == 0 {
+                        let _ = q.cancel(&id);
+                        if round % 6 == 0 {
+                            let _ = q.delete(&id);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        if round % 3 == 0 {
+            eventually("cleanup done", || {
+                e.db.pending_cleanups().unwrap().is_empty()
+            })
+            .await;
+            // From now on no late thread makes the folder again.
+            assert!(!e.temp_dir(&id).exists());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!e.temp_dir(&id).exists());
+            let _ = std::fs::remove_dir_all(e.root().join(MODEL));
+        } else {
+            // Paused at any moment of the start, the job really stands still.
+            for n in 0..4 {
+                let _ = e.queue.resume(&id);
+                let micros = (round * 211 + n * 977) % 5000;
+                std::thread::sleep(Duration::from_micros(micros));
+                if e.queue.pause(&id).is_err() {
+                    break; // done
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let bytes = || e.queue.get(&id).unwrap().job.row.done_bytes;
+                let before = bytes();
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                assert_eq!(bytes(), before, "a paused job goes on");
+            }
+            let _ = e.queue.resume(&id);
+            e.wait(&id, JobState::Done).await;
+            e.assert_files(&files);
+            eventually("temp folder removed", || !e.temp_dir(&id).exists()).await;
+            std::fs::remove_dir_all(e.root().join(MODEL)).unwrap();
+        }
+        let jobs = e.db.list_jobs().unwrap();
+        assert!(!jobs.iter().any(|j| j.state == JobState::Running));
+    }
+    // Three files at once; a second run of a job would add to that. The fake CDN
+    // notices a closed connection a little late.
+    let peak = e.net.peak.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(peak <= 12, "{peak}");
+}
+
+#[tokio::test]
+async fn a_failing_cleanup_is_not_tried_more_often_because_of_another_one() {
+    use hds_server::storage::FsOp;
+    let e = Engine::start(&one_file()).await;
+    // A cancelled job on a storage that is gone.
+    let other = e.dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let other = other.to_str().unwrap().to_owned();
+    e.db.set_download_path(&other).unwrap();
+    e.net.set_model("org/b", &one_file());
+    let b = e.create_model("org/b").await.job.row.id;
+    e.queue.cancel(&b).unwrap();
+    e.db.set_download_path(e.root().to_str().unwrap()).unwrap();
+    // Another cancelled job whose thread hangs: its removal is polled all the time.
+    e.net
+        .always("big.bin", Reply::Slow(4096, Duration::from_millis(10)));
+    let a = e.create().await;
+    e.wait_part(&a, "big.bin", 8192).await;
+    e.faults.hang(FsOp::Write);
+    eventually("write hangs", || e.faults.waiting() > 0).await;
+    e.queue.cancel(&a).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let tries = || e.faults.count_at(FsOp::OpenRoot, &other);
+    let before = tries();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // One try per 200 ms (twice `storage_retry`), not one per 100 ms.
+    let more = tries() - before;
+    assert!((2..=11).contains(&more), "{more} tries in 2 s");
+    e.faults.release();
+    eventually("temp folder removed", || !e.temp_dir(&a).exists()).await;
+}
+
 #[tokio::test]
 async fn progress_events_are_throttled_and_state_changes_are_not() {
     let mut l = limits();
@@ -397,7 +508,7 @@ async fn event_and_status_shapes_match_the_contract() {
          finished_at id model_id revision root speed_bps started_at state total_bytes wait_reason"
     );
     assert_eq!(keys(&v["files"][0]), "done_bytes error path size state");
-    let status = e.queue.refresh_storage().await;
+    let status = e.queue.refresh_storage().await.unwrap();
     let v = serde_json::to_value(&status).unwrap();
     assert_eq!(
         keys(&v),

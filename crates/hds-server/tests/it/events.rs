@@ -3,8 +3,9 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
-use hds_server::events::feed;
+use futures_util::{Stream, StreamExt, poll};
+use hds_server::events::{Message, PING_INTERVAL, feed};
+use hds_server::queue::Queue;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -313,8 +314,16 @@ async fn a_client_that_fell_behind_gets_a_new_snapshot() {
     let second = api.create_job("org/second").await;
     api.wait_state(&first, "running").await;
 
-    let mut stream =
-        Box::pin(feed(api.state.queue.clone(), CancellationToken::new(), || true).unwrap());
+    let mut stream = Box::pin(
+        feed(
+            api.state.queue.clone(),
+            CancellationToken::new(),
+            PING_INTERVAL,
+            || true,
+        )
+        .await
+        .unwrap(),
+    );
     let opening = stream.next().await.unwrap();
     assert_eq!(opening.event, "snapshot");
 
@@ -343,16 +352,250 @@ async fn a_client_that_fell_behind_gets_a_new_snapshot() {
     assert_eq!(state_of(&first), "running");
     // Nothing older than the snapshot follows it.
     api.state.queue.resume(&second).unwrap();
-    let next = tokio::time::timeout(Duration::from_secs(5), stream.next())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(next.event, "job");
-    let job: Value = serde_json::from_str(&next.data).unwrap();
-    assert_eq!(
-        (job["id"].as_str().unwrap(), job["state"].as_str().unwrap()),
-        (second.as_str(), "queued")
+    expect_job(&mut stream, &second, "queued").await;
+}
+
+#[tokio::test]
+async fn a_quiet_stream_gets_pings() {
+    let interval = Duration::from_millis(200);
+    let api = Api::start_with(Options {
+        ping_interval: Some(interval),
+        ..Options::default()
+    })
+    .await;
+    let start = Instant::now();
+    let mut sse = Sse::open(&api).await;
+    let (name, _) = sse.next_within("snapshot", Duration::from_secs(5)).await;
+    assert_eq!(name, "snapshot");
+    // Nothing else happens on this server: only pings follow, one per interval.
+    for n in 1..=3 {
+        let (name, data) = sse.next_within("a ping", Duration::from_secs(5)).await;
+        assert_eq!((name.as_str(), data), ("ping", json!({})));
+        assert!(start.elapsed() >= interval * n, "ping {n} came too early");
+    }
+}
+
+#[tokio::test]
+async fn pings_come_every_15_seconds_by_default() {
+    assert_eq!(PING_INTERVAL, Duration::from_secs(15));
+    let api = Api::start().await;
+    assert_eq!(api.state.ping_interval, PING_INTERVAL);
+}
+
+#[tokio::test]
+async fn a_busy_stream_gets_pings_too() {
+    let api = Api::start().await;
+    api.ready().await;
+    api.net.always("big.bin", Reply::HangAfter(5000));
+    let first = api.create_job(MODEL).await;
+    api.net.set_model("org/second", &one_file());
+    let second = api.create_job("org/second").await;
+    api.wait_state(&first, "running").await;
+
+    let interval = Duration::from_millis(100);
+    let stop = CancellationToken::new();
+    let queue = &api.state.queue;
+    let mut stream = Box::pin(
+        feed(queue.clone(), stop.clone(), interval, || true)
+            .await
+            .unwrap(),
     );
+    assert_eq!(stream.next().await.unwrap().event, "snapshot");
+    let (mut pings, mut jobs) = (0u32, 0u32);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        // Two more events before one is read: the stream is never without a job event.
+        queue.pause(&second).unwrap();
+        queue.resume(&second).unwrap();
+        // The timer of this one thread needs a turn.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let message = stream.next().await.unwrap();
+        match message.event {
+            "ping" => {
+                assert_eq!(message.data, "{}");
+                pings += 1;
+            }
+            "job" => jobs += 1,
+            _ => {}
+        }
+    }
+    assert!((3..=10).contains(&pings), "{pings} pings in 1 s");
+    assert!(jobs > pings, "only {jobs} job events");
+    // A ping that is due does not keep a stopped stream open.
+    tokio::time::sleep(interval * 2).await;
+    stop.cancel();
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn a_reader_that_was_frozen_gets_one_ping_not_many() {
+    let api = Api::start().await;
+    let interval = Duration::from_millis(100);
+    let queue = api.state.queue.clone();
+    let mut stream = Box::pin(
+        feed(queue, CancellationToken::new(), interval, || true)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(stream.next().await.unwrap().event, "snapshot");
+    tokio::time::sleep(interval * 8).await;
+    let pings = async {
+        let mut pings = 0;
+        loop {
+            if stream.next().await.unwrap().event == "ping" {
+                pings += 1;
+            }
+            if pings == 2 {
+                return;
+            }
+        }
+    };
+    let start = Instant::now();
+    pings.await;
+    // The second one is a whole interval after the first.
+    assert!(start.elapsed() >= interval, "{:?}", start.elapsed());
+}
+
+/// Ends all database calls that were started before.
+async fn flush(queue: &Queue) {
+    queue.run(|_| Ok(())).await.unwrap();
+}
+
+/// The next event about this job has this state. Other events (free space, the
+/// progress of another job) can come before it.
+async fn expect_job(stream: &mut (impl Stream<Item = Message> + Unpin), id: &str, state: &str) {
+    let job = async {
+        loop {
+            let message = stream.next().await.unwrap();
+            let data: Value = serde_json::from_str(&message.data).unwrap();
+            if message.event == "job" && data["id"] == id {
+                return data;
+            }
+        }
+    };
+    let job = tokio::time::timeout(Duration::from_secs(5), job).await;
+    assert_eq!(job.expect("the event was lost")["state"], state);
+}
+
+/// A change after the snapshot was read, but before its reader goes on.
+#[tokio::test]
+async fn a_change_right_after_the_first_snapshot_is_not_lost() {
+    let api = Api::start().await;
+    api.ready().await;
+    api.net.always("big.bin", Reply::HangAfter(5000));
+    let first = api.create_job(MODEL).await;
+    api.net.set_model("org/second", &one_file());
+    let second = api.create_job("org/second").await;
+    api.wait_state(&first, "running").await;
+    let queue = &api.state.queue;
+
+    let stop = CancellationToken::new();
+    let mut opening = Box::pin(feed(queue.clone(), stop, PING_INTERVAL, || true));
+    assert!(poll!(&mut opening).is_pending());
+    flush(queue).await; // the snapshot was read
+    queue.pause(&second).unwrap();
+    let mut stream = Box::pin(opening.await.unwrap());
+    let snapshot = stream.next().await.unwrap();
+    assert_eq!(snapshot.event, "snapshot");
+    assert!(!snapshot.data.contains("paused"), "read too late");
+    expect_job(&mut stream, &second, "paused").await;
+}
+
+#[tokio::test]
+async fn a_change_right_after_a_new_snapshot_is_not_lost() {
+    let api = Api::start().await;
+    api.ready().await;
+    api.net.always("big.bin", Reply::HangAfter(5000));
+    let first = api.create_job(MODEL).await;
+    api.net.set_model("org/second", &one_file());
+    let second = api.create_job("org/second").await;
+    api.wait_state(&first, "running").await;
+    let queue = &api.state.queue;
+
+    let stop = CancellationToken::new();
+    let stream = feed(queue.clone(), stop, PING_INTERVAL, || true).await;
+    let mut stream = Box::pin(stream.unwrap());
+    assert_eq!(stream.next().await.unwrap().event, "snapshot");
+    for _ in 0..200 {
+        queue.pause(&second).unwrap();
+        queue.resume(&second).unwrap();
+    }
+    // The stream notices that it fell behind, and asks for a snapshot.
+    let mut next = stream.next();
+    assert!(poll!(&mut next).is_pending());
+    flush(queue).await;
+    queue.pause(&second).unwrap();
+    let snapshot = next.await.unwrap();
+    assert_eq!(snapshot.event, "snapshot");
+    assert!(!snapshot.data.contains("paused"), "read too late");
+    expect_job(&mut stream, &second, "paused").await;
+}
+
+/// The server has one thread here; the engine has its own runtime.
+#[tokio::test]
+async fn a_hanging_database_blocks_no_other_requests() {
+    let engine = tokio::runtime::Runtime::new().unwrap();
+    let mut api = Api::start_with(Options {
+        ping_interval: Some(Duration::from_millis(100)),
+        engine: Some(engine.handle().clone()),
+        ..Options::default()
+    })
+    .await;
+    api.ready().await;
+    api.net.always("big.bin", Reply::HangAfter(5000));
+    let id = api.create_job(MODEL).await;
+    api.wait_state(&id, "running").await;
+    let mut sse = Sse::open(&api).await;
+    sse.next_within("snapshot", Duration::from_secs(5)).await;
+
+    api.gate.hang();
+    let ask = |method: reqwest::Method, path: String| {
+        let request = api
+            .client
+            .request(method.clone(), api.url(&path))
+            .header("cookie", &api.cookie);
+        let request = match method {
+            reqwest::Method::GET => request,
+            _ => request.json(&json!({})),
+        };
+        tokio::spawn(async move { request.send().await.unwrap().status().as_u16() })
+    };
+    let mut waiting = vec![ask(reqwest::Method::POST, format!("/api/jobs/{id}/pause"))];
+    for path in ["/api/jobs", "/api/settings", "/api/storage", "/api/events"] {
+        for _ in 0..30 {
+            waiting.push(ask(reqwest::Method::GET, path.to_owned()));
+        }
+    }
+    waiting.push(ask(reqwest::Method::GET, format!("/api/jobs/{id}")));
+    crate::support::eventually("the database hangs", || api.gate.waiting() > 0).await;
+
+    let at = Instant::now();
+    for _ in 0..3 {
+        assert_eq!(api.get("/api/health").await.status(), 200);
+        let model = api.get(&format!("/api/model?id={MODEL}")).await;
+        assert_eq!(model.status(), 200);
+        sse.until("a ping", |n, _| n == "ping").await;
+    }
+    assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
+    assert!(waiting.iter().all(|w| !w.is_finished()));
+    api.gate.release();
+    for w in waiting {
+        assert_eq!(w.await.unwrap(), 200);
+    }
+    api.wait_state(&id, "paused").await;
+
+    // Stopping does not wait for a hanging database either.
+    let at = Instant::now();
+    api.gate.hang();
+    tokio::join!(api.state.queue.shutdown(), async {
+        let hung = api.client.get(api.url("/api/health")).send().await;
+        assert_eq!(hung.unwrap().status(), 200);
+    });
+    assert!(at.elapsed() < Duration::from_secs(4), "{:?}", at.elapsed());
+    api.gate.release();
+    drop(sse);
+    api.stop_server().await;
+    engine.shutdown_background();
 }
 
 #[tokio::test]

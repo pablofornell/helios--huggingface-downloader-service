@@ -273,6 +273,184 @@ async fn create_errors() {
     assert!(list["jobs"].as_array().unwrap().is_empty());
 }
 
+// ---- jobs for one commit ----
+
+const NEW_COMMIT: &str = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+
+/// The old commit has `big.bin` and `old.txt`, the new one a changed `big.bin` and `new.txt`.
+fn move_main(api: &Api) {
+    let old = [
+        file("big.bin", data(3000, 1), true),
+        file("old.txt", data(20, 2), false),
+    ];
+    let new = [
+        file("big.bin", data(4000, 5), true),
+        file("new.txt", data(30, 6), false),
+    ];
+    api.net.set_model(MODEL, &old);
+    api.net.push_commit(MODEL, NEW_COMMIT, &new);
+}
+
+async fn no_jobs(api: &Api) {
+    let (_, list) = status_json(api.get("/api/jobs").await).await;
+    assert!(list["jobs"].as_array().unwrap().is_empty(), "{list}");
+}
+
+#[tokio::test]
+async fn a_job_takes_the_commit_that_the_user_saw() {
+    let api = ready_api().await;
+    let old = [
+        file("big.bin", data(3000, 1), true),
+        file("old.txt", data(20, 2), false),
+    ];
+    api.net.set_model(MODEL, &old);
+    let page = format!("/api/model?id={MODEL}&revision=main");
+    let (_, seen) = status_json(api.get(&page).await).await;
+    assert_eq!(seen["commit"], COMMIT);
+    // `main` moves while the user looks at the page.
+    move_main(&api);
+    let before = api.net.info_seen().len();
+    let resp = api
+        .post(
+            "/api/jobs",
+            json!({"model_id": MODEL, "revision": "main", "commit": seen["commit"],
+                   "files": ["big.bin", "old.txt"]}),
+        )
+        .await;
+    let (status, job) = status_json(resp).await;
+    assert_eq!(status, 201, "{job}");
+    assert_eq!(api.net.info_seen()[before..], [COMMIT.to_owned()]);
+    assert_eq!(job["commit"], COMMIT);
+    assert_eq!(job["revision"], "main");
+    assert_eq!(job["total_bytes"], 3020);
+
+    api.wait_state(job["id"].as_str().unwrap(), "done").await;
+    let dest = Path::new(&api.root()).join(MODEL);
+    for f in &old {
+        assert!(std::fs::read(dest.join(&f.path)).unwrap() == f.data);
+    }
+    assert!(!dest.join("new.txt").exists());
+}
+
+#[tokio::test]
+async fn all_files_means_all_files_of_the_commit() {
+    let api = ready_api().await;
+    move_main(&api);
+    let resp = api
+        .post("/api/jobs", json!({"model_id": MODEL, "commit": COMMIT}))
+        .await;
+    let (status, job) = status_json(resp).await;
+    assert_eq!(status, 201, "{job}");
+    let paths: Vec<_> = job["files"].as_array().unwrap().iter().collect();
+    assert_eq!(paths.len(), 2);
+    assert_eq!(paths[0]["path"], "big.bin");
+    assert_eq!(paths[0]["size"], 3000);
+    assert_eq!(paths[1]["path"], "old.txt");
+}
+
+#[tokio::test]
+async fn without_a_commit_a_job_takes_the_current_one() {
+    for body in [
+        json!({"model_id": MODEL}),
+        json!({"model_id": MODEL, "revision": "main", "commit": null}),
+    ] {
+        let api = ready_api().await;
+        // The page is cached with the old commit; the job must not use that.
+        let page = format!("/api/model?id={MODEL}&revision=main");
+        assert_eq!(api.get(&page).await.status(), 200);
+        move_main(&api);
+        let (status, job) = status_json(api.post("/api/jobs", body).await).await;
+        assert_eq!(status, 201, "{job}");
+        assert_eq!(job["commit"], NEW_COMMIT);
+        assert_eq!(job["total_bytes"], 4030);
+        api.wait_state(job["id"].as_str().unwrap(), "done").await;
+        let dest = Path::new(&api.root()).join(MODEL);
+        assert!(std::fs::read(dest.join("big.bin")).unwrap() == data(4000, 5));
+    }
+}
+
+#[tokio::test]
+async fn a_commit_in_upper_case_is_stored_in_lower_case() {
+    let api = ready_api().await;
+    move_main(&api);
+    let resp = api
+        .post(
+            "/api/jobs",
+            json!({"model_id": MODEL, "revision": "refs/pr/1",
+                   "commit": NEW_COMMIT.to_uppercase()}),
+        )
+        .await;
+    let (status, job) = status_json(resp).await;
+    assert_eq!(status, 201, "{job}");
+    assert_eq!(job["commit"], NEW_COMMIT);
+    // A label only: the Hub was never asked for it.
+    assert_eq!(job["revision"], "refs/pr/1");
+    assert_eq!(api.net.info_seen(), [NEW_COMMIT]);
+    api.wait_state(job["id"].as_str().unwrap(), "done").await;
+}
+
+#[tokio::test]
+async fn commit_errors() {
+    let api = ready_api().await;
+    move_main(&api);
+    for (body, status, code) in [
+        // Not 40 hex digits.
+        (json!({"commit": ""}), 400, "invalid_request"),
+        (json!({"commit": "main"}), 400, "invalid_request"),
+        (json!({"commit": "1111111"}), 400, "invalid_request"),
+        (json!({"commit": "g".repeat(40)}), 400, "invalid_request"),
+        (json!({"commit": "a".repeat(41)}), 400, "invalid_request"),
+        (json!({"commit": 7}), 400, "invalid_request"),
+        // The label must be valid too.
+        (
+            json!({"commit": COMMIT, "revision": "a/../b"}),
+            400,
+            "invalid_request",
+        ),
+        // Files of the other commit.
+        (
+            json!({"commit": COMMIT, "files": ["new.txt"]}),
+            400,
+            "invalid_request",
+        ),
+        (
+            json!({"commit": NEW_COMMIT, "files": ["old.txt"]}),
+            400,
+            "invalid_request",
+        ),
+        // Nobody knows this commit.
+        (json!({"commit": "0".repeat(40)}), 404, "hf_not_found"),
+        // Other fields are still refused.
+        (
+            json!({"commit": COMMIT, "commit_hash": COMMIT}),
+            400,
+            "invalid_request",
+        ),
+    ] {
+        let mut body = body;
+        body["model_id"] = json!(MODEL);
+        let (got, answer) = status_json(api.post("/api/jobs", body.clone()).await).await;
+        assert_eq!(
+            (got, answer["error"]["code"].as_str()),
+            (status, Some(code)),
+            "{body}"
+        );
+    }
+    no_jobs(&api).await;
+}
+
+#[tokio::test]
+async fn a_hub_that_answers_with_another_commit_makes_no_job() {
+    let api = ready_api().await;
+    move_main(&api);
+    api.net.claim_commit(NEW_COMMIT);
+    let resp = api
+        .post("/api/jobs", json!({"model_id": MODEL, "commit": COMMIT}))
+        .await;
+    expect_error(resp, 502, "hf_unavailable").await;
+    no_jobs(&api).await;
+}
+
 #[tokio::test]
 async fn unfinished_jobs_block_a_second_one_and_failed_ones_count() {
     let api = ready_api().await;

@@ -6,6 +6,7 @@
 //! [`crate::web`].
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
@@ -16,6 +17,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router, middleware};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use tracing::Level;
@@ -24,7 +26,7 @@ use crate::auth::{self, Auth};
 use crate::config::Config;
 use crate::db::{Db, DbError};
 use crate::hub::{HubClient, HubError, SearchPage, SearchParams, Sort};
-use crate::queue::Queue;
+use crate::queue::{self, Queue};
 use crate::storage::{Limits, Storage};
 use crate::web::{self, Assets};
 use crate::{events, routes};
@@ -263,6 +265,8 @@ pub struct AppState {
     /// Cancelled when the server starts to stop: event streams end at once, so
     /// that the graceful shutdown of the HTTP server does not wait for them.
     pub shutdown: CancellationToken,
+    /// Time between two `ping` events of a stream (tests shorten it).
+    pub ping_interval: Duration,
     /// The web UI files.
     pub assets: Arc<dyn Assets>,
 }
@@ -272,22 +276,27 @@ pub enum StartError {
     #[error("cannot set up the Hub client: {0}")]
     Hub(#[from] HubError),
     #[error("cannot start the download queue: {0}")]
-    Queue(#[from] DbError),
+    Queue(#[from] queue::StartError),
 }
 
 impl AppState {
     /// Starts the download queue with the default limits on the allowed roots of
-    /// the configuration. Must run inside a tokio runtime.
-    pub fn new(config: Config, db: Db) -> Result<Self, StartError> {
+    /// the configuration. The queue works on the runtime `engine`.
+    pub fn new(config: Config, db: Db, engine: &Handle) -> Result<Self, StartError> {
         let storage = Storage::new(config.allowed_roots.clone(), Limits::default(), None);
-        Self::with_storage(config, db, storage)
+        Self::with_storage(config, db, storage, engine)
     }
 
     /// Like [`AppState::new`] with another storage (tests shorten its limits).
-    pub fn with_storage(config: Config, db: Db, storage: Storage) -> Result<Self, StartError> {
+    pub fn with_storage(
+        config: Config,
+        db: Db,
+        storage: Storage,
+        engine: &Handle,
+    ) -> Result<Self, StartError> {
         let hub = HubClient::new(config.hf_base.clone(), config.hf_token.as_ref())?;
         let auth = Arc::new(Auth::new(&config.password));
-        let queue = Queue::start(db.clone(), hub.clone(), storage)?;
+        let queue = Queue::start(db.clone(), hub.clone(), storage, engine)?;
         Ok(Self {
             config: Arc::new(config),
             db,
@@ -295,6 +304,7 @@ impl AppState {
             auth,
             queue,
             shutdown: CancellationToken::new(),
+            ping_interval: events::PING_INTERVAL,
             assets: Arc::new(web::Embedded),
         })
     }

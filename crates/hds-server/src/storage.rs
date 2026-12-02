@@ -108,6 +108,8 @@ pub enum FsOp {
     Write,
     Sync,
     Rename,
+    /// Sync of the model folder after a file was moved there.
+    SyncDir,
     Remove,
 }
 
@@ -319,6 +321,8 @@ fn remove_tree(dir: &OwnedFd, name: &std::ffi::CStr) -> io::Result<()> {
 pub(crate) struct RootDir {
     pub(crate) fd: OwnedFd,
     id: (u64, u64),
+    /// Not later than the check of the marker.
+    pub(crate) checked: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,10 +336,6 @@ impl RootDir {
         Ok(stat_in(&self.fd, MARKER)
             .during("Cannot read the marker file")?
             .is_some_and(|s| is_regular(&s)))
-    }
-
-    pub(crate) fn same_as(&self, other: &Self) -> bool {
-        self.id == other.id
     }
 
     pub(crate) fn space(&self) -> Result<Space, StorageError> {
@@ -410,6 +410,7 @@ impl Storage {
 
     /// Opens a root after checking that its real path is below an allowed root.
     fn open_unmarked(&self, root: &str) -> Result<RootDir, StorageError> {
+        let checked = Instant::now();
         self.hook(FsOp::OpenRoot, root)
             .during("Cannot open the folder")?;
         let real = match std::fs::canonicalize(root) {
@@ -455,6 +456,7 @@ impl Storage {
         Ok(RootDir {
             fd,
             id: (stat.st_dev, stat.st_ino),
+            checked,
         })
     }
 
@@ -468,6 +470,34 @@ impl Storage {
         }
     }
 
+    /// Opens the root again after a call that may have taken long: the marker must
+    /// still be there, in the same directory.
+    pub(crate) fn reopen_root(
+        &self,
+        path: &str,
+        before: &RootDir,
+    ) -> Result<RootDir, StorageError> {
+        let now = self.open_root(path)?;
+        if now.id != before.id {
+            return Err(StorageError::Unavailable(
+                "The storage was mounted again.".to_owned(),
+            ));
+        }
+        Ok(now)
+    }
+
+    /// Before each step that writes outside a job: not when the caller gave up while
+    /// the storage was hanging, and not while another call on it hangs.
+    fn may_write(&self, root: &str, abandoned: &AtomicBool) -> Result<(), StorageError> {
+        if abandoned.load(Ordering::Relaxed) {
+            return Err(StorageError::Aborted);
+        }
+        if self.stalled(root) {
+            return Err(StorageError::Stalled);
+        }
+        Ok(())
+    }
+
     fn lexically_allowed(&self, root: &str) -> bool {
         self.inner
             .allowed_roots
@@ -475,7 +505,11 @@ impl Storage {
             .any(|a| Path::new(root).starts_with(a))
     }
 
-    fn test_blocking(&self, path: &str) -> Result<StorageTest, StorageError> {
+    fn test_blocking(
+        &self,
+        path: &str,
+        abandoned: &AtomicBool,
+    ) -> Result<StorageTest, StorageError> {
         let mut t = StorageTest {
             path: path.to_owned(),
             exists: false,
@@ -496,14 +530,19 @@ impl Storage {
             Err(e) => return Err(e),
         };
         t.exists = true;
-        match self.describe(&root, &mut t) {
+        match self.describe(&root, &mut t, abandoned) {
             Ok(()) => t.writable = true,
             Err(e) => t.message = Some(e.to_string()),
         }
         Ok(t)
     }
 
-    fn describe(&self, root: &RootDir, t: &mut StorageTest) -> Result<(), StorageError> {
+    fn describe(
+        &self,
+        root: &RootDir,
+        t: &mut StorageTest,
+        abandoned: &AtomicBool,
+    ) -> Result<(), StorageError> {
         t.initialized = root.has_marker()?;
         let fs = rustix::fs::fstatfs(&root.fd).during("Cannot read the file system type")?;
         let (name, network) = filesystem_name(fs.f_type as u32);
@@ -512,28 +551,42 @@ impl Storage {
         let space = root.space()?;
         t.free_bytes = Some(space.free_bytes);
         t.total_bytes = Some(space.total_bytes);
-        self.write_test(root)
+        self.write_test(root, &t.path, abandoned)
     }
 
     /// Creates, writes, syncs, renames and removes a file with a unique name.
-    fn write_test(&self, root: &RootDir) -> Result<(), StorageError> {
+    fn write_test(
+        &self,
+        root: &RootDir,
+        path: &str,
+        abandoned: &AtomicBool,
+    ) -> Result<(), StorageError> {
+        const WHAT: &str = "The write test failed";
         let first = format!(".hds-test-{}", uuid::Uuid::new_v4());
         let second = format!("{first}-renamed");
+        self.may_write(path, abandoned)?;
+        self.hook(FsOp::Write, &first).during(WHAT)?;
+        self.may_write(path, abandoned)?;
+        let file = create_new(root, &first).during(WHAT)?;
         let result = (|| {
-            self.hook(FsOp::Write, &first)?;
-            let file = create_new(root, &first)?;
-            io::Write::write_all(&mut &file, b"HDS write test\n")?;
-            file.sync_all()?;
-            rustix::fs::renameat(&root.fd, &first, &root.fd, &second)?;
-            rustix::fs::unlinkat(&root.fd, &second, AtFlags::empty())?;
-            Ok::<_, io::Error>(())
+            self.may_write(path, abandoned)?;
+            io::Write::write_all(&mut &file, b"HDS write test\n").during(WHAT)?;
+            self.may_write(path, abandoned)?;
+            self.hook(FsOp::Sync, &first).during(WHAT)?;
+            file.sync_all().during(WHAT)?;
+            self.may_write(path, abandoned)?;
+            self.hook(FsOp::Rename, &first).during(WHAT)?;
+            rustix::fs::renameat(&root.fd, &first, &root.fd, &second).during(WHAT)?;
+            rustix::fs::unlinkat(&root.fd, &second, AtFlags::empty()).during(WHAT)
         })();
         if result.is_err() {
+            // Our own file goes away in any case. Both names: a rename that failed
+            // may have happened on the server.
             for name in [&first, &second] {
                 let _ = rustix::fs::unlinkat(&root.fd, name, AtFlags::empty());
             }
         }
-        result.during("The write test failed")
+        result
     }
 
     fn initialize_blocking(
@@ -546,12 +599,11 @@ impl Storage {
             other => other?,
         };
         if !root.has_marker()? {
-            // The caller gave up while the storage was hanging: change nothing now.
-            if abandoned.load(Ordering::Relaxed) {
-                return Err(StorageError::Aborted);
-            }
+            const WHAT: &str = "Cannot create the marker file";
+            self.may_write(path, abandoned)?;
+            self.hook(FsOp::Write, MARKER).during(WHAT)?;
+            self.may_write(path, abandoned)?;
             (|| {
-                self.hook(FsOp::Write, MARKER)?;
                 let file = match create_new(&root, MARKER) {
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
                     other => other?,
@@ -560,9 +612,9 @@ impl Storage {
                 file.sync_all()?;
                 Ok::<_, io::Error>(rustix::fs::fsync(&root.fd)?)
             })()
-            .during("Cannot create the marker file")?;
+            .during(WHAT)?;
         }
-        self.test_blocking(path)
+        self.test_blocking(path, abandoned)
     }
 
     // ---- bounded checks ----
@@ -634,7 +686,7 @@ impl Storage {
     /// Looks at a folder and runs a write test in it.
     pub async fn test(&self, raw: &str) -> Result<StorageTest, StorageError> {
         let path = normalize_root(raw)?;
-        self.bounded(path.clone(), move |s, _| s.test_blocking(&path))
+        self.bounded(path.clone(), move |s, gone| s.test_blocking(&path, gone))
             .await
     }
 

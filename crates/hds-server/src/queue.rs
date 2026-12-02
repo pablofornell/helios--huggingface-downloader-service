@@ -3,14 +3,20 @@
 //! A single scheduler task starts and ends jobs, so a job never runs twice at
 //! once. User actions change only the database state (compare-and-set) and tell
 //! the scheduler to stop; they never wait for the storage or the network.
+//!
+//! The database can be slow. The engine runs on its own tokio runtime, and
+//! request handlers use [`Queue::run`], so that only the engine and one extra
+//! thread ever wait for it.
 
 use std::collections::{HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tokio::sync::{Notify, broadcast};
+use tokio::runtime::Handle;
+use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
@@ -20,7 +26,7 @@ use crate::db::{
     WaitReason,
 };
 use crate::download::{self, FileDone, FileError, FileJob, Found, LiveFile};
-use crate::hub::HubClient;
+use crate::hub::{self, HubClient, HubError};
 use crate::storage::{Space, Storage, StorageError, check_repo_path, lock};
 
 const EVENT_BUFFER: usize = 256;
@@ -28,6 +34,8 @@ const EVENT_BUFFER: usize = 256;
 pub const MAX_PARALLEL_FILES: u32 = 8;
 /// Pause between looks at storage threads that are still running.
 const BUSY_POLL: Duration = Duration::from_millis(100);
+/// Database calls of requests that wait for their turn; more wait before this.
+const CALL_QUEUE: usize = 64;
 const CLEANUP_RETRY: Duration = Duration::from_secs(30);
 
 /// `Job` of the API.
@@ -52,6 +60,8 @@ pub struct JobDetail {
 pub struct CreateJob {
     pub model_id: String,
     pub revision: String,
+    /// The commit to use; `None` means the current commit of `revision`.
+    pub commit: Option<String>,
     /// `None` means all files.
     pub files: Option<Vec<String>>,
 }
@@ -180,8 +190,54 @@ impl From<DbError> for Outcome {
     }
 }
 
+type Call = Box<dyn FnOnce() + Send>;
+
+/// One thread for calls that may wait for the database.
+struct CallThread {
+    tx: mpsc::Sender<Call>,
+}
+
+impl CallThread {
+    fn start() -> std::io::Result<Self> {
+        let (tx, mut rx) = mpsc::channel::<Call>(CALL_QUEUE);
+        std::thread::Builder::new()
+            .name("hds-db".to_owned())
+            .spawn(move || {
+                while let Some(call) = rx.blocking_recv() {
+                    // A panic is reported by its hook; its caller gets an error.
+                    let _ = catch_unwind(AssertUnwindSafe(call));
+                }
+            })?;
+        Ok(Self { tx })
+    }
+
+    /// Runs `f` on the thread, in the order of the calls. When the future is
+    /// dropped, `f` runs completely or not at all.
+    async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, ApiError> {
+        let gone = || ApiError::internal("a database call crashed");
+        let (tx, rx) = oneshot::channel();
+        let call = Box::new(move || {
+            let _ = tx.send(f());
+        });
+        self.tx.send(call).await.map_err(|_| gone())?;
+        rx.await.map_err(|_| gone())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error("{0}")]
+    Db(#[from] DbError),
+    #[error("cannot start a thread: {0}")]
+    Thread(#[from] std::io::Error),
+}
+
 struct Inner {
     db: Db,
+    calls: CallThread,
     hub: HubClient,
     storage: Storage,
     active: Mutex<Option<Arc<Live>>>,
@@ -199,21 +255,29 @@ struct Inner {
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
-/// Handle of the download engine. Cheap to clone.
+/// Handle of the download engine. Cheap to clone. The methods that are not async
+/// may wait for the database: on an async thread, call them inside [`Queue::run`].
 #[derive(Clone)]
 pub struct Queue {
     inner: Arc<Inner>,
 }
 
 impl Queue {
-    /// Recovers from a crash and starts the engine. Must run inside a tokio runtime.
-    pub fn start(db: Db, hub: HubClient, storage: Storage) -> Result<Self, DbError> {
+    /// Recovers from a crash and starts the engine on the runtime `engine`. Request
+    /// handlers must not run there: the engine blocks its threads on the database.
+    pub fn start(
+        db: Db,
+        hub: HubClient,
+        storage: Storage,
+        engine: &Handle,
+    ) -> Result<Self, StartError> {
         let recovered = db.reset_running_to_queued()?;
         if recovered > 0 {
             tracing::info!(recovered, "jobs return to the queue after a restart");
         }
         let inner = Arc::new(Inner {
             db,
+            calls: CallThread::start()?,
             hub,
             storage,
             active: Mutex::default(),
@@ -228,9 +292,9 @@ impl Queue {
             tasks: Mutex::default(),
         });
         let tasks = vec![
-            tokio::spawn(schedule(Arc::clone(&inner))),
-            tokio::spawn(monitor(Arc::clone(&inner))),
-            tokio::spawn(clean(Arc::clone(&inner))),
+            engine.spawn(schedule(Arc::clone(&inner))),
+            engine.spawn(monitor(Arc::clone(&inner))),
+            engine.spawn(clean(Arc::clone(&inner))),
         ];
         *lock(&inner.tasks) = tasks;
         Ok(Self { inner })
@@ -245,19 +309,47 @@ impl Queue {
         self.inner.events.subscribe()
     }
 
-    /// Creates a job pinned to the current commit of the revision.
+    /// Runs `f` on the thread for database calls. When the future is dropped (the
+    /// client went away), `f` runs completely or not at all.
+    pub async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Self) -> Result<T, ApiError> + Send + 'static,
+    ) -> Result<T, ApiError> {
+        let me = self.clone();
+        self.inner.calls.run(move || f(&me)).await?
+    }
+
+    /// Creates a job pinned to the given commit, else to the current commit of the
+    /// revision.
     pub async fn create(&self, request: CreateJob) -> Result<JobDetail, ApiError> {
-        let inner = &self.inner;
-        let root = inner.db.download_path()?.ok_or_else(|| {
+        let path = self.run(|q| Ok(q.inner.db.download_path()?)).await?;
+        let root = path.ok_or_else(|| {
             ApiError::new(
                 ErrorCode::NotInitialized,
                 "Set the download folder in the settings first.",
             )
         })?;
-        let info = inner
+        // With a commit the revision is only a label, but it is stored and shown.
+        hub::validate_revision(&request.revision)?;
+        let commit = request
+            .commit
+            .as_deref()
+            .map(hub::parse_commit)
+            .transpose()?;
+        let info = self
+            .inner
             .hub
-            .model_info_fresh(&request.model_id, &request.revision)
+            .model_info_fresh(
+                &request.model_id,
+                commit.as_deref().unwrap_or(&request.revision),
+            )
             .await?;
+        if commit.is_some_and(|c| c != info.commit) {
+            return Err(HubError::Unavailable(
+                "Hugging Face answered with another commit.".to_owned(),
+            )
+            .into());
+        }
         check_repo_path(&info.id)?;
 
         let invalid = |m: String| ApiError::new(ErrorCode::InvalidRequest, m);
@@ -294,19 +386,22 @@ impl Queue {
         }
         check_clashes(&files)?;
 
-        let id = uuid::Uuid::new_v4().to_string();
-        inner.db.insert_job(&NewJob {
-            id: id.clone(),
+        let job = NewJob {
+            id: uuid::Uuid::new_v4().to_string(),
             model_id: info.id.clone(),
             revision: request.revision,
             commit: info.commit.clone(),
             destination: format!("{}/{}", root.trim_end_matches('/'), info.id),
             root,
             files,
-        })?;
-        inner.emit_job(&id);
-        inner.wake_scheduler.notify_one();
-        self.get(&id)
+        };
+        self.run(move |q| {
+            q.inner.db.insert_job(&job)?;
+            q.inner.emit_job(&job.id);
+            q.inner.wake_scheduler.notify_one();
+            q.get(&job.id)
+        })
+        .await
     }
 
     /// All jobs, newest first.
@@ -407,14 +502,15 @@ impl Queue {
 
     /// Checks the configured storage now (at most twice `probe_timeout`). Call after a
     /// settings change or an initialization.
-    pub async fn refresh_storage(&self) -> StorageStatus {
-        self.inner.check_storage().await;
+    pub async fn refresh_storage(&self) -> Result<StorageStatus, ApiError> {
+        self.inner.check_storage().await?;
         self.inner.wake_scheduler.notify_one();
-        self.inner.storage_status()
+        self.run(|q| Ok(q.storage())).await
     }
 
     /// Stops all work and saves the progress. Takes `Limits::shutdown` at most,
-    /// even when the storage hangs.
+    /// even when the storage or the database hangs. What a hung database could not
+    /// save is repaired at the next start, like after a crash.
     pub async fn shutdown(&self) {
         self.inner.shutdown.cancel();
         let tasks = std::mem::take(&mut *lock(&self.inner.tasks));
@@ -580,9 +676,10 @@ impl Inner {
     }
 
     /// One at a time: an older result must not replace a newer one.
-    async fn check_storage(&self) {
+    async fn check_storage(self: &Arc<Self>) -> Result<(), ApiError> {
         let _turn = self.check_turn.lock().await;
-        match self.db.download_path() {
+        let me = Arc::clone(self);
+        match self.calls.run(move || me.db.download_path()).await? {
             Ok(Some(path)) => {
                 let result = self.storage.probe(&path).await;
                 *lock(&self.checked) = Some((path, result));
@@ -590,7 +687,8 @@ impl Inner {
             Ok(None) => *lock(&self.checked) = None,
             Err(e) => tracing::error!(error = %e, "cannot read the settings"),
         }
-        self.emit_storage_if_changed();
+        let me = Arc::clone(self);
+        self.calls.run(move || me.emit_storage_if_changed()).await
     }
 
     /// Records why a queued job cannot start.
@@ -946,7 +1044,8 @@ async fn monitor(inner: Arc<Inner>) {
     let interval = inner.storage.limits().probe_interval;
     let work = async {
         loop {
-            inner.check_storage().await;
+            // An error is already in the log.
+            let _ = inner.check_storage().await;
             tokio::select! {
                 () = tokio::time::sleep(interval) => {}
                 () = inner.wake_monitor.notified() => {}
@@ -962,9 +1061,11 @@ async fn monitor(inner: Arc<Inner>) {
 /// Removes temporary folders of done, cancelled and deleted jobs, after the last
 /// storage thread of the job has ended. What fails is tried again later.
 async fn clean(inner: Arc<Inner>) {
+    // Roots where a removal failed, with the time of the next try.
+    let mut retry_at = HashMap::new();
     let work = async {
         loop {
-            let after = clean_once(&inner).await.unwrap_or_else(|e| {
+            let after = clean_once(&inner, &mut retry_at).await.unwrap_or_else(|e| {
                 tracing::error!(error = %e, "cannot read the cleanup list");
                 Some(CLEANUP_RETRY)
             });
@@ -987,25 +1088,34 @@ async fn clean(inner: Arc<Inner>) {
 }
 
 /// Returns when to look again; `None` when nothing is left to do.
-async fn clean_once(inner: &Inner) -> Result<Option<Duration>, DbError> {
-    let mut again = None;
-    let mut hung = HashSet::new();
+async fn clean_once(
+    inner: &Inner,
+    retry_at: &mut HashMap<String, Instant>,
+) -> Result<Option<Duration>, DbError> {
+    let retry = CLEANUP_RETRY.min(inner.storage.limits().storage_retry.saturating_mul(2));
+    let mut again: Option<Duration> = None;
+    let mut look_again = |after: Duration| {
+        again = Some(again.map_or(after, |a| a.min(after)));
+    };
     for (job_id, root) in inner.db.pending_cleanups()? {
         if inner.live_of(&job_id).is_some() || inner.storage.job_busy(&job_id) {
-            again = Some(BUSY_POLL);
+            look_again(BUSY_POLL);
             continue;
         }
-        if hung.contains(&root) {
+        let wait = retry_at
+            .get(&root)
+            .map(|t| t.saturating_duration_since(Instant::now()))
+            .filter(|d| !d.is_zero());
+        if let Some(wait) = wait {
+            look_again(wait);
             continue;
         }
         match inner.storage.remove_job_dir(&root, &job_id).await {
             Ok(()) => inner.db.cleanup_done(&job_id)?,
             Err(e) => {
                 tracing::warn!(job = job_id, error = %e, "cannot remove a temporary folder yet");
-                hung.insert(root);
-                again = again.or(Some(
-                    CLEANUP_RETRY.min(inner.storage.limits().storage_retry.saturating_mul(2)),
-                ));
+                retry_at.insert(root, Instant::now() + retry);
+                look_again(retry);
             }
         }
     }

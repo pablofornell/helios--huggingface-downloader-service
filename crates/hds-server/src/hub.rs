@@ -158,6 +158,15 @@ pub fn validate_revision(rev: &str) -> Result<(), HubError> {
     Ok(())
 }
 
+/// A full commit hash (40 hex digits), in lower case. The Hub also accepts short
+/// hashes, so it cannot do this check.
+pub fn parse_commit(commit: &str) -> Result<String, HubError> {
+    if !is_hex(commit, 40) {
+        return Err(HubError::Invalid(format!("Invalid commit {commit:?}.")));
+    }
+    Ok(commit.to_ascii_lowercase())
+}
+
 /// A repository-relative file path: no empty, `.` or `..` segments, no control characters.
 pub fn validate_file_path(path: &str) -> bool {
     !path.is_empty()
@@ -807,6 +816,24 @@ mod tests {
             "", "/main", "main/", "a//b", "a/../b", "a..b", ".x", "a/.x", "a b", "a?b", "a#b",
         ] {
             assert!(validate_revision(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn commit_rules() {
+        assert_eq!(parse_commit(&"aB".repeat(20)).unwrap(), "ab".repeat(20));
+        for bad in [
+            "",
+            "main",
+            "abcdef12",
+            &"a".repeat(39),
+            &"a".repeat(41),
+            &"g".repeat(40),
+            &format!(" {}", "a".repeat(39)),
+            // 40 bytes, 20 characters.
+            &"é".repeat(20),
+        ] {
+            assert!(parse_commit(bad).is_err(), "{bad:?}");
         }
     }
 

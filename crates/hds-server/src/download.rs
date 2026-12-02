@@ -250,7 +250,6 @@ struct Part {
     /// Length that is known to be on stable storage.
     synced: u64,
     hasher: Hasher,
-    root_checked: Instant,
 }
 
 /// The state that lives on the storage thread of one file.
@@ -313,7 +312,12 @@ impl PartFile {
             .into();
         let mut hasher = Hasher::new(&self.file);
         self.hash_file(&file, file_size(&self.file), &mut hasher, ctl)?;
-        Ok(hasher.verify(&self.file))
+        let Some(sha256) = hasher.verify(&self.file) else {
+            return Ok(None);
+        };
+        // The run that moved the file here may have ended before this.
+        self.sync_dir(&dir)?;
+        Ok(Some(sha256))
     }
 
     fn hash_file(
@@ -347,11 +351,23 @@ impl PartFile {
         Ok(())
     }
 
+    /// Makes the names in a model folder safe.
+    fn sync_dir(&self, dir: &OwnedFd) -> Result<(), StorageError> {
+        self.storage
+            .hook(FsOp::SyncDir, &self.file.path)
+            .and_then(|()| Ok(rustix::fs::fsync(dir)?))
+            .during("Cannot sync the model folder")
+    }
+
     /// Checks an existing final file, else opens the part and hashes what it has.
     /// `Some` is the SHA-256 of a correct final file.
     fn prepare(&mut self, ctl: &DiskCtl) -> Result<Option<String>, StorageError> {
         let root = self.storage.open_root(&self.root_path)?;
-        if let Some(sha256) = self.existing_final(&root, ctl)? {
+        let existing = self.existing_final(&root, ctl)?;
+        // The hash can take long. Nothing is created, and no file counts as
+        // verified, on a storage that is gone.
+        let root = self.storage.reopen_root(&self.root_path, &root)?;
+        if let Some(sha256) = existing {
             self.live
                 .done
                 .store(file_size(&self.file), Ordering::Relaxed);
@@ -396,6 +412,7 @@ impl PartFile {
         }
         let mut hasher = Hasher::new(&self.file);
         self.hash_file(&file, offset, &mut hasher, ctl)?;
+        let root = self.storage.reopen_root(&self.root_path, &root)?;
         self.live.done.store(offset, Ordering::Relaxed);
         self.part = Some(Part {
             root,
@@ -404,21 +421,15 @@ impl PartFile {
             offset,
             synced: offset,
             hasher,
-            root_checked: Instant::now(),
         });
         Ok(())
     }
 
     /// Checks that the marker is still there, in the directory the part was opened in.
     fn recheck_root(&mut self) -> Result<(), StorageError> {
-        let now = self.storage.open_root(&self.root_path)?;
+        let (storage, path) = (self.storage.clone(), self.root_path.clone());
         let part = self.part()?;
-        if !now.same_as(&part.root) {
-            return Err(StorageError::Unavailable(
-                "The storage was mounted again.".to_owned(),
-            ));
-        }
-        part.root_checked = Instant::now();
+        part.root = storage.reopen_root(&path, &part.root)?;
         Ok(())
     }
 
@@ -434,7 +445,7 @@ impl PartFile {
     }
 
     fn try_write(&mut self, data: &Bytes) -> Result<(), StorageError> {
-        if self.part()?.root_checked.elapsed() >= self.storage.limits().marker_recheck {
+        if self.part()?.root.checked.elapsed() >= self.storage.limits().marker_recheck {
             self.recheck_root()?;
         }
         let hooked = self.storage.hook(FsOp::Write, &self.file.path);
@@ -503,14 +514,17 @@ impl PartFile {
         let size = file_size(&self.file);
         let name = self.part_name();
         self.sync()?;
+        let on_disk = self
+            .part()?
+            .file
+            .metadata()
+            .during("Cannot read the temporary file")?;
+        // The sync may have hung for long. Look again before anything changes.
+        self.recheck_root()?;
         let mut part = self
             .part
             .take()
             .ok_or_else(|| StorageError::Failed("The file is not open.".to_owned()))?;
-        let on_disk = part
-            .file
-            .metadata()
-            .during("Cannot read the temporary file")?;
         let hasher = std::mem::replace(&mut part.hasher, Hasher::new(&self.file));
         let verified = hasher.verify(&self.file);
         let (Some(sha256), true) = (verified, on_disk.len() == size && part.offset == size) else {
@@ -520,9 +534,6 @@ impl PartFile {
             return Ok(Finish::Mismatch);
         };
 
-        // The sync may have hung for long. Look again before the model folder changes.
-        self.part = Some(part);
-        self.recheck_root()?;
         ctl.check()?;
         self.storage
             .hook(FsOp::Rename, &self.file.path)
@@ -530,16 +541,12 @@ impl PartFile {
         ctl.check()?;
         let (dirs, final_name) = split_path(&self.file.path);
         let final_dirs = self.model_id.split('/').chain(dirs);
-        let part = self
-            .part
-            .take()
-            .ok_or_else(|| StorageError::Failed("The file is not open.".to_owned()))?;
         let dir = open_dir(&part.root.fd, final_dirs, true)
             .during("Cannot create the model folder")?
             .ok_or_else(|| StorageError::Unavailable("The model folder is gone.".to_owned()))?;
         rustix::fs::renameat(&part.dir, &name, &dir, final_name)
             .during("Cannot move the file into place")?;
-        rustix::fs::fsync(&dir).during("Cannot sync the model folder")?;
+        self.sync_dir(&dir)?;
         Ok(Finish::Done(sha256))
     }
 }

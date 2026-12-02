@@ -234,8 +234,10 @@ pub struct LoginBody {
 pub async fn login(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    ApiJson(body): ApiJson<LoginBody>,
+    body: Result<ApiJson<LoginBody>, ApiError>,
 ) -> Result<Response, ApiError> {
+    // The message of the parser can repeat the body, with the password.
+    let ApiJson(body) = body.map_err(|e| ApiError::new(e.code, "The login request is invalid."))?;
     let ip = limiter_key(peer.ip());
     if let Err(wait) = state.auth.limiter().begin(ip, Instant::now()) {
         return Err(ApiError::new(

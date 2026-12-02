@@ -99,6 +99,102 @@ async fn marker_that_vanishes_before_the_move_blocks_it() {
     e.assert_files(&files);
 }
 
+/// Limits with the real time between two marker checks of a file.
+fn rare_marker_checks() -> Limits {
+    Limits {
+        marker_recheck: Duration::from_secs(600),
+        write_stall: Duration::from_secs(60),
+        ..limits()
+    }
+}
+
+#[tokio::test]
+async fn marker_that_vanishes_during_the_hash_of_an_existing_file() {
+    for same_content in [false, true] {
+        let files = one_file();
+        let e = Engine::start_with(&files, rare_marker_checks()).await;
+        std::fs::create_dir_all(e.root().join(MODEL)).unwrap();
+        let seed = if same_content { 1 } else { 9 };
+        std::fs::write(e.final_path("big.bin"), data(100_000, seed)).unwrap();
+        e.faults.hang(FsOp::Read);
+        let id = e.create().await;
+        eventually("read hangs", || e.faults.waiting() > 0).await;
+        e.remove_marker();
+        e.faults.release();
+        let d = e
+            .wait_job(&id, "storage wait", |d| d.job.row.wait_reason.is_some())
+            .await;
+        assert_eq!(d.job.row.wait_reason, Some(WaitReason::StorageUnavailable));
+        assert_eq!(d.job.row.files_done, 0);
+        assert!(!e.root().join(".hds").exists());
+        assert!(e.net.resolves("big.bin").is_empty());
+        e.put_marker();
+        e.wait(&id, JobState::Done).await;
+        e.assert_files(&files);
+    }
+}
+
+#[tokio::test]
+async fn marker_that_vanishes_during_the_hash_of_a_part() {
+    let files = one_file();
+    let e = Engine::start_with(&files, rare_marker_checks()).await;
+    e.net.script("big.bin", &[Reply::HangAfter(40_000)]);
+    let id = e.create().await;
+    e.wait_part(&id, "big.bin", 20_000).await;
+    e.queue.pause(&id).unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let before = e.part_len(&id, "big.bin");
+    let asked = e.net.resolves("big.bin").len();
+    e.faults.hang(FsOp::Read);
+    e.queue.resume(&id).unwrap();
+    eventually("read hangs", || e.faults.waiting() > 0).await;
+    e.remove_marker();
+    e.faults.release();
+    e.wait_job(&id, "storage wait", |d| d.job.row.wait_reason.is_some())
+        .await;
+    assert_eq!(e.part_len(&id, "big.bin"), before);
+    assert_eq!(e.net.resolves("big.bin").len(), asked);
+    e.put_marker();
+    e.wait(&id, JobState::Done).await;
+    e.assert_files(&files);
+}
+
+#[tokio::test]
+async fn root_that_is_replaced_during_a_hash() {
+    let files = one_file();
+    let e = Engine::start_with(&files, rare_marker_checks()).await;
+    std::fs::create_dir_all(e.root().join(MODEL)).unwrap();
+    std::fs::write(e.final_path("big.bin"), &files[0].data).unwrap();
+    e.faults.hang(FsOp::Read);
+    let id = e.create().await;
+    eventually("read hangs", || e.faults.waiting() > 0).await;
+    std::fs::rename(e.root(), e.dir.path().join("moved-away")).unwrap();
+    std::fs::create_dir(e.root()).unwrap();
+    e.put_marker();
+    e.faults.release();
+    // The file that was hashed is not here: it must be downloaded.
+    e.wait(&id, JobState::Done).await;
+    e.assert_files(&files);
+}
+
+#[tokio::test]
+async fn bad_part_stays_when_the_marker_vanished_during_the_sync() {
+    let files = one_file();
+    let e = Engine::start_with(&files, rare_marker_checks()).await;
+    e.net.script("big.bin", &[Reply::Garbage]);
+    e.faults.hang(FsOp::Sync);
+    let id = e.create().await;
+    eventually("sync hangs", || e.faults.waiting() > 0).await;
+    e.remove_marker();
+    e.faults.release();
+    e.wait_job(&id, "storage wait", |d| d.job.row.wait_reason.is_some())
+        .await;
+    assert!(e.part_path(&id, "big.bin").exists());
+    e.put_marker();
+    e.wait(&id, JobState::Done).await;
+    e.assert_files(&files);
+}
+
 #[tokio::test]
 async fn replaced_root_is_noticed() {
     // Like an unmount that uncovers another folder with the same path.
@@ -409,11 +505,15 @@ async fn test_and_initialize() {
     std::fs::create_dir(root.join(MARKER)).unwrap();
     assert_eq!(s.check_root(path).await, Err(StorageError::NotInitialized));
 
-    let faults = Faults::default();
-    faults.fail(FsOp::Write, ENOSPC);
-    let s = Storage::new(vec![dir.path().to_owned()], limits(), Some(faults.hook()));
-    let t = s.test(path).await.unwrap();
-    assert!(t.exists && !t.writable && t.message.is_some());
+    let before = tree(&root);
+    for op in [FsOp::Write, FsOp::Sync, FsOp::Rename] {
+        let faults = Faults::default();
+        faults.fail(op, ENOSPC);
+        let s = Storage::new(vec![dir.path().to_owned()], limits(), Some(faults.hook()));
+        let t = s.test(path).await.unwrap();
+        assert!(t.exists && !t.writable && t.message.is_some());
+        assert_eq!(tree(&root), before, "a failed test leaves nothing behind");
+    }
 }
 
 // ---- hanging storage ----
@@ -462,11 +562,14 @@ async fn hung_write_is_shown_and_everything_stays_responsive() {
 
     let mut storage_states = Vec::new();
     let mut waits = Vec::new();
-    while let Ok(ev) = events.try_recv() {
-        match ev {
-            Event::Storage(s) => storage_states.push(s.state),
-            Event::Job(d) if d.job.row.id == id => waits.push(d.job.row.wait_reason),
-            _ => {}
+    // The event can come a moment after the state itself.
+    let wait = Duration::from_secs(2);
+    while storage_states.last() != Some(&StorageState::Ok) || !events.is_empty() {
+        match tokio::time::timeout(wait, events.recv()).await {
+            Ok(Ok(Event::Storage(s))) => storage_states.push(s.state),
+            Ok(Ok(Event::Job(d))) if d.job.row.id == id => waits.push(d.job.row.wait_reason),
+            Ok(Ok(_)) => {}
+            other => panic!("{other:?} after {storage_states:?}"),
         }
     }
     assert!(
@@ -642,6 +745,69 @@ async fn late_initialize_does_nothing() {
     assert!(tree(dir.path()).is_empty());
 }
 
+#[tokio::test]
+async fn late_test_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    for op in [FsOp::OpenRoot, FsOp::Write, FsOp::Sync, FsOp::Rename] {
+        let faults = Faults::default();
+        let mut l = limits();
+        // Long enough to reach the call that hangs, also on a busy disk.
+        l.probe_timeout = Duration::from_secs(3);
+        let s = Storage::new(vec![dir.path().to_owned()], l, Some(faults.hook()));
+        faults.hang(op);
+        let path = dir.path().to_str().unwrap();
+        let hangs = eventually("the call hangs", || faults.waiting() > 0);
+        let (result, ()) = tokio::join!(s.test(path), hangs);
+        assert_eq!(result, Err(StorageError::Stalled));
+        // A test that hung before its first write has written nothing.
+        let left = tree(dir.path()).len();
+        assert_eq!(left, usize::from(matches!(op, FsOp::Sync | FsOp::Rename)));
+        faults.release();
+        eventually("the call returned", || faults.count(op) > 0).await;
+        // Its own file goes away.
+        eventually("nothing is left", || tree(dir.path()).is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if op == FsOp::OpenRoot {
+            assert_eq!(faults.count(FsOp::Write), 0);
+        }
+        assert!(tree(dir.path()).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn no_write_test_and_no_marker_on_a_stalled_storage() {
+    // A busy disk may be slow for real: this is not about the probe timeout.
+    let mut l = limits();
+    l.probe_timeout = Duration::from_secs(10);
+    let e = Engine::start_with(&one_file(), l).await;
+    e.net
+        .always("big.bin", Reply::Slow(4096, Duration::from_millis(10)));
+    let id = e.create().await;
+    e.wait_part(&id, "big.bin", 8192).await;
+    e.faults.hang(FsOp::Write);
+    e.wait_job(&id, "stalled", |d| {
+        d.job.row.wait_reason == Some(WaitReason::StorageStalled)
+    })
+    .await;
+    let root = e.root().to_str().unwrap().to_owned();
+    let ops = e.queue.storage_ops();
+    let t = ops.test(&root).await.unwrap();
+    assert!(t.exists && t.initialized && !t.writable && t.message.is_some());
+    e.remove_marker();
+    assert_eq!(ops.initialize(&root).await, Err(StorageError::Stalled));
+    assert!(!e.root().join(MARKER).exists());
+    // Only the write of the job hangs.
+    assert_eq!(e.faults.waiting(), 1);
+    // Other folders are not affected.
+    let other = e.dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    e.put_marker();
+    e.faults.release();
+    e.wait(&id, JobState::Done).await;
+    assert!(ops.test(&root).await.unwrap().writable);
+    assert!(ops.test(other.to_str().unwrap()).await.unwrap().writable);
+}
+
 #[test]
 fn shutdown_is_bounded_while_the_storage_hangs() {
     for op in [FsOp::Write, FsOp::OpenRoot] {
@@ -673,21 +839,32 @@ fn shutdown_is_bounded_while_the_storage_hangs() {
 #[tokio::test]
 async fn slow_but_moving_storage_is_not_stalled() {
     // Hashing a large part takes longer than the limit but makes progress.
-    let files = vec![file("f.bin", data(40_000_000, 1), true)];
+    let files = vec![file("f.bin", data(80_000_000, 1), true)];
     let mut l = limits();
-    l.write_stall = Duration::from_millis(150);
+    l.write_stall = Duration::from_secs(1);
     l.write_buffer = 1 << 20;
     l.sync_every = 1 << 30;
     let e = Engine::start_with(&files, Limits { ..l }).await;
     std::fs::create_dir_all(e.root().join(MODEL)).unwrap();
     std::fs::write(e.final_path("f.bin"), &files[0].data).unwrap();
+    // On the disk before the start, so that nothing else is slow.
+    let stored = std::fs::File::open(e.final_path("f.bin")).unwrap();
+    stored.sync_all().unwrap();
     let id = e.create().await;
-    loop {
-        let d = e.queue.get(&id).unwrap();
-        assert_eq!(d.job.row.wait_reason, None);
-        if d.job.row.state == JobState::Done {
-            break;
+    let start = Instant::now();
+    let hashed = || e.faults.count(FsOp::SyncDir) > 0;
+    while !hashed() {
+        let wait = e.queue.get(&id).unwrap().job.row.wait_reason;
+        // The folder sync after the hash may really be slow.
+        if !hashed() {
+            assert_eq!(wait, None);
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    let took = start.elapsed();
+    assert!(
+        took > Duration::from_secs(1),
+        "too fast to prove it: {took:?}"
+    );
+    e.wait(&id, JobState::Done).await;
 }

@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{ApiError, ApiJson, ApiPath, AppState, ErrorCode, VERSION};
-use crate::queue::{CreateJob, Job, MAX_PARALLEL_FILES, StorageStatus};
+use crate::queue::{CreateJob, Job, MAX_PARALLEL_FILES, Queue, StorageStatus};
 use crate::storage::StorageTest;
 
 // ---- jobs ----
@@ -20,7 +20,7 @@ pub struct JobList {
 
 pub async fn list_jobs(State(state): State<AppState>) -> Result<Json<JobList>, ApiError> {
     Ok(Json(JobList {
-        jobs: state.queue.list()?,
+        jobs: state.queue.run(Queue::list).await?,
     }))
 }
 
@@ -29,6 +29,8 @@ pub async fn list_jobs(State(state): State<AppState>) -> Result<Json<JobList>, A
 pub struct CreateJobBody {
     model_id: String,
     revision: Option<String>,
+    /// `null` or absent means the current commit of the revision.
+    commit: Option<String>,
     /// `null` or absent means all files.
     files: Option<Vec<String>>,
 }
@@ -43,6 +45,7 @@ pub async fn create_job(
             .revision
             .filter(|r| !r.is_empty())
             .unwrap_or_else(|| "main".to_owned()),
+        commit: body.commit,
         files: body.files,
     };
     let detail = state.queue.create(request).await?;
@@ -53,42 +56,47 @@ pub async fn get_job(
     State(state): State<AppState>,
     ApiPath(id): ApiPath,
 ) -> Result<Response, ApiError> {
-    Ok(Json(state.queue.get(&id)?).into_response())
+    let detail = state.queue.run(move |q| q.get(&id)).await?;
+    Ok(Json(detail).into_response())
 }
 
 pub async fn pause_job(
     State(state): State<AppState>,
     ApiPath(id): ApiPath,
 ) -> Result<Json<Job>, ApiError> {
-    Ok(Json(state.queue.pause(&id)?))
+    let job = state.queue.run(move |q| q.pause(&id)).await?;
+    Ok(Json(job))
 }
 
 pub async fn resume_job(
     State(state): State<AppState>,
     ApiPath(id): ApiPath,
 ) -> Result<Json<Job>, ApiError> {
-    Ok(Json(state.queue.resume(&id)?))
+    let job = state.queue.run(move |q| q.resume(&id)).await?;
+    Ok(Json(job))
 }
 
 pub async fn retry_job(
     State(state): State<AppState>,
     ApiPath(id): ApiPath,
 ) -> Result<Json<Job>, ApiError> {
-    Ok(Json(state.queue.retry(&id)?))
+    let job = state.queue.run(move |q| q.retry(&id)).await?;
+    Ok(Json(job))
 }
 
 pub async fn cancel_job(
     State(state): State<AppState>,
     ApiPath(id): ApiPath,
 ) -> Result<Json<Job>, ApiError> {
-    Ok(Json(state.queue.cancel(&id)?))
+    let job = state.queue.run(move |q| q.cancel(&id)).await?;
+    Ok(Json(job))
 }
 
 pub async fn delete_job(
     State(state): State<AppState>,
     ApiPath(id): ApiPath,
 ) -> Result<StatusCode, ApiError> {
-    state.queue.delete(&id)?;
+    state.queue.run(move |q| q.delete(&id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -118,8 +126,13 @@ fn settings(state: &AppState) -> Result<Settings, ApiError> {
     })
 }
 
+async fn current_settings(state: AppState) -> Result<Settings, ApiError> {
+    let queue = state.queue.clone();
+    queue.run(move |_| settings(&state)).await
+}
+
 pub async fn get_settings(State(state): State<AppState>) -> Result<Json<Settings>, ApiError> {
-    Ok(Json(settings(&state)?))
+    Ok(Json(current_settings(state).await?))
 }
 
 #[derive(Deserialize)]
@@ -151,17 +164,21 @@ pub async fn put_settings(
         None => None,
         Some(raw) => Some(state.queue.storage_ops().check_root(raw).await?),
     };
-    state.db.set_settings(path.as_deref(), parallel)?;
-    if path.is_some() {
-        state.queue.refresh_storage().await;
+    let (db, new_path) = (state.db.clone(), path.is_some());
+    state
+        .queue
+        .run(move |_| Ok(db.set_settings(path.as_deref(), parallel)?))
+        .await?;
+    if new_path {
+        state.queue.refresh_storage().await?;
     }
-    Ok(Json(settings(&state)?))
+    Ok(Json(current_settings(state).await?))
 }
 
 // ---- storage ----
 
-pub async fn get_storage(State(state): State<AppState>) -> Json<StorageStatus> {
-    Json(state.queue.storage())
+pub async fn get_storage(State(state): State<AppState>) -> Result<Json<StorageStatus>, ApiError> {
+    Ok(Json(state.queue.run(|q| Ok(q.storage())).await?))
 }
 
 #[derive(Deserialize)]
@@ -183,6 +200,6 @@ pub async fn initialize_storage(
 ) -> Result<Json<StorageTest>, ApiError> {
     let result = state.queue.storage_ops().initialize(&body.path).await?;
     // The configured folder may be this one: show its new state at once.
-    state.queue.refresh_storage().await;
+    state.queue.refresh_storage().await?;
     Ok(Json(result))
 }

@@ -339,6 +339,28 @@ async fn bad_input_gives_contract_errors() {
         assert_eq!(error_code(resp).await, "invalid_request");
     }
 
+    // The answer never repeats what was sent: it could be a password.
+    for body in [
+        r#"{"password": {"hunter2-secret": 1}}"#,
+        r#"{"password": ["hunter2-secret"]}"#,
+        r#""hunter2-secret""#,
+        r#"{"password": "hunter2-secret", "password": "hunter2-secret"}"#,
+        "hunter2-secret",
+    ] {
+        let resp = app
+            .client
+            .post(app.url("/api/login"))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{body}");
+        let text = resp.text().await.unwrap();
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(text.contains("The login request is invalid."), "{text}");
+    }
+
     // Query extractor rejections.
     for path in [
         "/api/models?sort=bogus",

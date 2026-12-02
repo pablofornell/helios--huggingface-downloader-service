@@ -8,37 +8,30 @@ use hds_server::api::{self, AppState};
 use hds_server::config::Config;
 use hds_server::db::Db;
 use tokio::net::TcpListener;
+use tokio::runtime::{Handle, Runtime};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::util::SubscriberInitExt;
 
 /// Open connections (event streams) get this long to end after a stop signal.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-/// The HTTP client logs signed download URLs at debug level: never let it.
-fn log_filter() -> EnvFilter {
-    let mut filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    for quiet in ["reqwest=info", "hyper=info", "hyper_util=info", "h2=info"] {
-        if let Ok(directive) = quiet.parse() {
-            filter = filter.add_directive(directive);
-        }
-    }
-    filter
-}
-
 fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(log_filter())
-        .init();
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    hds_server::logging::subscriber(filter, std::io::stdout).init();
 
-    let runtime = match tokio::runtime::Runtime::new() {
-        Ok(r) => r,
-        Err(e) => {
+    // The engine waits for the database on its threads: requests get their own.
+    let (engine, runtime) = match (Runtime::new(), Runtime::new()) {
+        (Ok(e), Ok(r)) => (e, r),
+        (Err(e), _) | (_, Err(e)) => {
             tracing::error!("cannot start the async runtime: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let result = runtime.block_on(run());
-    // Never wait for blocking threads: a name lookup or a storage call may hang.
+    let result = runtime.block_on(run(engine.handle()));
+    // Never wait for blocked threads: a name lookup, a storage call or the database
+    // may hang.
+    engine.shutdown_background();
     runtime.shutdown_background();
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -49,7 +42,7 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<(), String> {
+async fn run(engine: &Handle) -> Result<(), String> {
     let config = Config::from_env().map_err(|e| format!("configuration error: {e}"))?;
 
     std::fs::create_dir_all(&config.data_dir)
@@ -67,7 +60,7 @@ async fn run() -> Result<(), String> {
         "starting hds-server {}",
         api::VERSION
     );
-    let state = AppState::new(config, db).map_err(|e| e.to_string())?;
+    let state = AppState::new(config, db, engine).map_err(|e| e.to_string())?;
     let queue = state.queue.clone();
     // Cancelled first: event streams end, then the server and the queue stop.
     let stop = state.shutdown.clone();

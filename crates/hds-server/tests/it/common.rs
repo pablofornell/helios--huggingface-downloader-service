@@ -248,7 +248,7 @@ pub async fn start_app_with(customize: impl FnOnce(&mut AppState)) -> TestApp {
     })
     .unwrap();
     let db = Db::open(&data.path().join("hds.db")).unwrap();
-    let mut state = AppState::new(config, db).unwrap();
+    let mut state = AppState::new(config, db, &tokio::runtime::Handle::current()).unwrap();
     customize(&mut state);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
