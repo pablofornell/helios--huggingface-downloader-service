@@ -71,7 +71,7 @@ Optional `task` (Hub pipeline tag) and `library` (Hub tag, for example `gguf`, `
 `JobDetail` = `Job` + `"files":[{"path":"a","size":10,"done_bytes":5,"state":"pending|downloading|verifying|done|skipped|failed","error":null}]` (`error` as a string).
 
 - `GET /api/jobs` -> `{"jobs":[Job]}` newest first.
-- `POST /api/jobs` `{"model_id":"org/name","revision":"main","files":["a"]}` -> 201 `JobDetail`. `files` null/absent = all. Unknown or empty list -> 400. Same model and destination unfinished -> 409 `duplicate_job`; a failed job counts as unfinished, so delete or cancel it first. No configured download path -> 409 `not_initialized`.
+- `POST /api/jobs` `{"model_id":"org/name","revision":"main","files":["a"]}` -> 201 `JobDetail`. `files` null/absent = all. Unknown or empty list -> 400. Same model and destination unfinished -> 409 `duplicate_job`; a failed job counts as unfinished, so delete or cancel it first. No configured download path -> 409 `not_initialized`. Optional `commit` (40 hex): the job uses exactly this commit, and `revision` stays the label that is shown. It must be the commit the client showed to the user. An unknown commit -> `hf_not_found`; not 40 hex -> `invalid_request`.
 - `GET /api/jobs/{id}` -> `JobDetail`
 - `POST /api/jobs/{id}/pause` (queued, running) · `resume` (paused) · `retry` (failed) · `cancel` (queued, running, paused, failed) -> 200 `Job`; otherwise 409 `invalid_state`. `cancel` deletes the partial files of that job (its temporary folder, in the background). Files that were already complete stay in the model folder.
 - `DELETE /api/jobs/{id}` (done, failed, cancelled) -> 204; model files stay. A failed job's temporary folder is removed.
@@ -107,6 +107,7 @@ The path must be absolute, below an allowed root, and initialized (else 409 `not
 - `event: job` `<JobDetail>` — job created or changed.
 - `event: job_removed` `{"id":"uuid"}`
 - `event: storage` `<GET /api/storage>`
+- `event: ping` `{}` — every 15 s on an otherwise quiet or busy stream, so that a client can detect a frozen server.
 
 The stream ends when the session ends (logout or expiry) and when the server stops. The answer has `Cache-Control: no-store` and `X-Accel-Buffering: no`.
 
