@@ -3,6 +3,7 @@
   import Box from '@lucide/svelte/icons/box';
   import Compass from '@lucide/svelte/icons/compass';
   import Copy from '@lucide/svelte/icons/copy';
+  import Database from '@lucide/svelte/icons/database';
   import Download from '@lucide/svelte/icons/download';
   import LibraryIcon from '@lucide/svelte/icons/library';
   import LogOut from '@lucide/svelte/icons/log-out';
@@ -16,12 +17,13 @@
   import Sun from '@lucide/svelte/icons/sun';
   import { tick } from 'svelte';
   import { signOut } from '../actions';
+  import type { RepoKind } from '../api/types';
   import { copyText } from '../clipboard';
-  import { parseInput } from '../modelref';
+  import { droppedLink, isRepo, parseInput, pastedRepo, repoKey } from '../modelref';
   import { live } from '../state/live.svelte';
   import { href, router } from '../state/router.svelte';
   import { theme } from '../state/theme.svelte';
-  import { S } from '../strings';
+  import { repoLabel, S } from '../strings';
   import Dialog from './Dialog.svelte';
 
   let { onclose }: { onclose: () => void } = $props();
@@ -47,18 +49,24 @@
   const commands = $derived.by((): Command[] => {
     const parsed = parseInput(text);
     const out: Command[] = [];
-    if (parsed.kind === 'model') {
-      out.push({ id: 'open', group: groups.model, label: S.palette.openModel(parsed.id), icon: ArrowRight, run: go(href.model(parsed.id, parsed.revision)), always: true });
+    if (isRepo(parsed)) {
+      // `owner/name` alone can be a model or a dataset. One that the server has comes first.
+      const has = (kind: RepoKind) => live.byRepo.has(repoKey(kind, parsed.id));
+      const both: RepoKind[] = has('dataset') && !has('model') ? ['dataset', 'model'] : ['model', 'dataset'];
+      for (const kind of parsed.explicit ? [parsed.kind] : both) {
+        out.push({ id: `open-${kind}`, group: groups.open, label: S.discover.openRepo(kind, parsed.id), icon: ArrowRight, run: go(href.repo(kind, parsed.id, parsed.revision)), always: true });
+      }
     }
     if (parsed.kind === 'unsupported') return out;
     out.push(
-      { id: 'discover', group: groups.go, label: S.nav.discover, icon: Compass, run: go(href.discover()) },
+      { id: 'discover', group: groups.go, label: S.palette.discover('model'), icon: Compass, run: go(href.discover()) },
+      { id: 'datasets', group: groups.go, label: S.palette.discover('dataset'), icon: Compass, run: go(href.discover({ kind: 'dataset' })) },
       { id: 'downloads', group: groups.go, label: S.nav.downloads, icon: Download, run: go(href.downloads()) },
       { id: 'library', group: groups.go, label: S.nav.library, icon: LibraryIcon, run: go(href.library()) },
       { id: 'settings', group: groups.go, label: S.nav.settings, icon: SettingsIcon, run: go(href.settings()) },
     );
     for (const job of live.jobs) {
-      const name = job.model_id;
+      const name = repoLabel(job.kind, job.model_id);
       if (job.state === 'running' || job.state === 'queued')
         out.push({ id: `pause-${job.id}`, group: groups.downloads, label: S.downloads.actionOn(S.downloads.actions.pause, name), icon: Pause, run: () => void live.act(job, 'pause') });
       if (job.state === 'paused')
@@ -67,10 +75,11 @@
         out.push({ id: `retry-${job.id}`, group: groups.downloads, label: S.downloads.actionOn(S.downloads.actions.retry, name), icon: RotateCcw, run: () => void live.act(job, 'retry') });
     }
     for (const job of live.done) {
-      if (!(parsed.kind === 'model' && parsed.id === job.model_id))
-        out.push({ id: `lib-${job.id}`, group: groups.library, label: S.palette.openModel(job.model_id), icon: Box, run: go(href.model(job.model_id, job.revision)), searchOnly: true });
+      const offered = isRepo(parsed) && parsed.id === job.model_id && (!parsed.explicit || parsed.kind === job.kind);
+      if (!offered)
+        out.push({ id: `lib-${job.id}`, group: groups.library, label: S.discover.openRepo(job.kind, job.model_id), icon: job.kind === 'dataset' ? Database : Box, run: go(href.repo(job.kind, job.model_id, job.revision)), searchOnly: true });
       out.push(
-        { id: `copy-${job.id}`, group: groups.library, label: S.palette.copyPath(job.model_id), icon: Copy, run: () => void copyText(job.destination), searchOnly: true },
+        { id: `copy-${job.id}`, group: groups.library, label: S.palette.copyPath(repoLabel(job.kind, job.model_id)), icon: Copy, run: () => void copyText(job.destination), searchOnly: true },
       );
     }
     out.push(
@@ -88,7 +97,10 @@
       return words.every((word) => hay.includes(word));
     });
     if (needle) {
-      found.push({ id: 'hub', group: groups.search, label: S.palette.searchHub(text.trim()), icon: Search, run: go(href.discover({ q: text.trim() })), always: true });
+      if (isRepo(parsed) && parsed.explicit) return found;
+      for (const kind of ['model', 'dataset'] as const) {
+        found.push({ id: `hub-${kind}`, group: groups.search, label: S.palette.searchHub(kind, text.trim()), icon: Search, run: go(href.discover({ kind, q: text.trim() })), always: true });
+      }
     }
     return found;
   });
@@ -118,6 +130,22 @@
     setTimeout(command.run);
   }
 
+  /** A pasted link opens at once, like in the search on Discover. */
+  function onpaste(event: ClipboardEvent) {
+    const repo = pastedRepo(event);
+    if (!repo?.explicit) return;
+    event.preventDefault();
+    onclose();
+    setTimeout(go(href.repo(repo.kind, repo.id, repo.revision)));
+  }
+
+  function ondrop(event: DragEvent) {
+    const link = droppedLink(event);
+    if (!link) return;
+    event.preventDefault();
+    text = link;
+  }
+
   function onkeydown(event: KeyboardEvent) {
     if (event.isComposing) return;
     if (event.key === 'ArrowDown') void move(index + 1);
@@ -138,6 +166,8 @@
     <input
       bind:value={text}
       {onkeydown}
+      {onpaste}
+      {ondrop}
       autofocus
       type="text"
       class="h-14 w-full min-w-0 bg-transparent text-lg outline-none"
@@ -182,7 +212,7 @@
     <span><kbd class="key">{S.palette.keys.enter}</kbd> {S.palette.hintSelect}</span>
     <span><kbd class="key">{S.palette.keys.escape}</kbd> {S.palette.hintClose}</span>
   </div>
-  <div class="sr-only" role="status">{S.palette.count(commands.length)}</div>
+  <div class="sr-only" role="status">{notice ?? S.palette.count(commands.length)}</div>
 </Dialog>
 
 <style>

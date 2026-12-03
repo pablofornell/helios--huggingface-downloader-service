@@ -19,7 +19,13 @@
     onpick: (preset: Preset) => void;
   } = $props();
 
-  const broad = $derived(presets.filter((preset) => preset.kind !== 'gguf'));
+  const broad = $derived(presets.filter((preset) => preset.kind === 'all' || preset.kind === 'safetensors'));
+  const groups = $derived(
+    [
+      { title: S.model.presetFormat, text: S.model.presetFormatText, names: S.model.fileFormats, list: presets.filter((preset) => preset.kind === 'format') },
+      { title: S.model.presetSplit, text: S.model.presetSplitText, names: S.model.splits, list: presets.filter((preset) => preset.kind === 'split') },
+    ].filter((group) => group.list.length),
+  );
   const quants = $derived(presets.filter((preset) => preset.kind === 'gguf'));
   const withProjector = $derived(
     quants.some((preset) => [...preset.paths].some((path) => /mmproj/i.test(path))),
@@ -52,6 +58,27 @@
       </label>
     {/each}
   </div>
+  {#each groups as group (group.title)}
+    <div class="mt-4">
+      <p class="font-semibold">{group.title}</p>
+      <p class="text-sm text-ink-2">{group.text}</p>
+      <div class="mt-2 grid grid-cols-[repeat(auto-fill,minmax(10.5rem,1fr))] gap-2">
+        {#each group.list as preset (preset.id)}
+          {@const on = current === preset.id}
+          <label class={['preset flex items-center gap-2.5 rounded-ctl border px-2.5 py-1.5', on ? 'is-on' : 'border-line']}>
+            <input class="proxy-input" type="radio" name="preset" checked={on} onchange={() => onpick(preset)} />
+            {@render dot(on)}
+            <span class="min-w-0">
+              <span class="block text-sm font-semibold">{group.names[preset.label!] ?? preset.label}</span>
+              <span class={['nums block text-xs', tooBig(preset) ? 'text-danger' : 'text-ink-2']}>
+                {S.model.filesIn(preset.paths.size)}, {bytes(preset.size)}{#if tooBig(preset)}<span class="sr-only">{' '}{S.model.tooBig}</span>{/if}
+              </span>
+            </span>
+          </label>
+        {/each}
+      </div>
+    </div>
+  {/each}
   {#if quants.length}
     <div class="mt-4">
       <p class="font-semibold">{S.model.presetGguf}</p>

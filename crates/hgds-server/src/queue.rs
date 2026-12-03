@@ -22,14 +22,19 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::{ApiError, ErrorCode};
 use crate::db::{
-    Db, DbError, FileRow, FileState, JobDetailRow, JobRow, JobState, NewFile, NewJob, StateChange,
-    WaitReason,
+    Db, DbError, FileRow, FileState, JobDetailRow, JobRow, JobState, NewFile, NewJob, RepoKind,
+    StateChange, WaitReason,
 };
 use crate::download::{self, FileDone, FileError, FileJob, Found, LiveFile};
 use crate::hub::{self, HubClient, HubError};
-use crate::storage::{Space, Storage, StorageError, check_repo_path, lock};
+use crate::storage::{Space, Storage, StorageError, check_repo_path, lock, repo_dirs};
 
-const EVENT_BUFFER: usize = 256;
+/// Every event of a job has all its files, and a client that does not read keeps all
+/// of these in memory. A client that falls behind gets a new snapshot.
+const EVENT_BUFFER: usize = 32;
+/// A job with more files than this sends its progress less often.
+const FILES_PER_INTERVAL: usize = 1000;
+const MAX_INTERVALS: usize = 10;
 /// Upper bound for the `parallel_files` setting.
 pub const MAX_PARALLEL_FILES: u32 = 8;
 /// Pause between looks at storage threads that are still running.
@@ -58,6 +63,7 @@ pub struct JobDetail {
 /// Body of `POST /api/jobs`.
 #[derive(Debug, Clone)]
 pub struct CreateJob {
+    pub kind: RepoKind,
     pub model_id: String,
     pub revision: String,
     /// The commit to use; `None` means the current commit of `revision`.
@@ -340,6 +346,7 @@ impl Queue {
             .inner
             .hub
             .model_info_fresh(
+                request.kind,
                 &request.model_id,
                 commit.as_deref().unwrap_or(&request.revision),
             )
@@ -350,7 +357,9 @@ impl Queue {
             )
             .into());
         }
-        check_repo_path(&info.id)?;
+        let folder: Vec<&str> = repo_dirs(info.kind, &info.id).collect();
+        let folder = folder.join("/");
+        check_repo_path(&folder)?;
 
         let invalid = |m: String| ApiError::new(ErrorCode::InvalidRequest, m);
         let wanted: Option<HashSet<&str>> = match &request.files {
@@ -362,7 +371,7 @@ impl Queue {
         };
         let known: HashSet<&str> = info.files.iter().map(|f| f.path.as_str()).collect();
         if let Some(unknown) = wanted.iter().flatten().find(|p| !known.contains(**p)) {
-            return Err(invalid(format!("The model has no file {unknown:?}.")));
+            return Err(invalid(format!("There is no file {unknown:?}.")));
         }
         let mut files = Vec::new();
         for f in &info.files {
@@ -382,16 +391,17 @@ impl Queue {
             });
         }
         if files.is_empty() {
-            return Err(invalid("The model has no files.".to_owned()));
+            return Err(invalid("The repository has no files.".to_owned()));
         }
         check_clashes(&files)?;
 
         let job = NewJob {
             id: uuid::Uuid::new_v4().to_string(),
+            kind: info.kind,
             model_id: info.id.clone(),
             revision: request.revision,
             commit: info.commit.clone(),
-            destination: format!("{}/{}", root.trim_end_matches('/'), info.id),
+            destination: format!("{}/{}", root.trim_end_matches('/'), folder),
             root,
             files,
         };
@@ -862,14 +872,17 @@ impl Inner {
     async fn start_check(&self, job: &JobRow, live: &Live) -> Result<Vec<usize>, Outcome> {
         let rows: Vec<FileRow> = live.files.iter().map(|(r, _)| r.clone()).collect();
         let disk = self.storage.open_disk(&job.id, &job.root, ())?;
-        let (storage, root, id, model) = (
+        let (storage, root, id, kind, model) = (
             self.storage.clone(),
             job.root.clone(),
             job.id.clone(),
+            job.kind,
             job.model_id.clone(),
         );
         let found = disk
-            .run(move |(), ctl| download::start_check(&storage, ctl, &root, &id, &model, &rows))
+            .run(move |(), ctl| {
+                download::start_check(&storage, ctl, &root, &id, (kind, &model), &rows)
+            })
             .await?;
         let mut todo = Vec::new();
         for (i, ((row, file), found)) in live.files.iter().zip(found).enumerate() {
@@ -910,6 +923,7 @@ impl Inner {
                     hub: self.hub.clone(),
                     job_id: job.id.clone(),
                     root: job.root.clone(),
+                    kind: job.kind,
                     model_id: job.model_id.clone(),
                     commit: job.commit.clone(),
                     file: row.clone(),
@@ -959,6 +973,11 @@ impl Inner {
         let mut last_saved = Instant::now();
         let mut last_tick = Instant::now();
         let mut last_speed = 0;
+        let mut last_sent = Instant::now();
+        let mut unsent = false;
+        let intervals = (1 + live.files.len() / FILES_PER_INTERVAL).min(MAX_INTERVALS);
+        // Half an interval less, so that a timer that is early by a little still counts.
+        let pause = limits.progress_interval.mul_f64(intervals as f64 - 0.5);
         loop {
             tokio::time::sleep(limits.progress_interval).await;
             let view = live.view(&self.storage);
@@ -983,8 +1002,12 @@ impl Inner {
                 self.emit_storage_if_changed();
                 self.wake_monitor.notify_one();
             }
-            if view != last || speed != last_speed {
+            unsent |= view != last || speed != last_speed;
+            // Why a job waits is shown at once.
+            if unsent && (view.wait != last.wait || last_sent.elapsed() >= pause) {
                 self.emit_job(&live.job_id);
+                last_sent = Instant::now();
+                unsent = false;
             }
             if view.done != last.done && last_saved.elapsed() >= limits.persist_interval {
                 last_saved = Instant::now();

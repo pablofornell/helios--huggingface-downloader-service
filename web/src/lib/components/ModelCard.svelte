@@ -4,7 +4,9 @@
   import Heart from '@lucide/svelte/icons/heart';
   import Lock from '@lucide/svelte/icons/lock';
   import type { ModelSummary } from '../api/types';
+  import { rowsOf, tagValues } from '../datasets';
   import { count, fullDate, percent, relative } from '../format';
+  import { repoKey } from '../modelref';
   import { live } from '../state/live.svelte';
   import { href } from '../state/router.svelte';
   import { S } from '../strings';
@@ -16,8 +18,11 @@
   let { model }: { model: ModelSummary } = $props();
 
   const FORMATS = ['gguf', 'safetensors', 'onnx', 'mlx', 'pytorch'];
-  const format = $derived(FORMATS.find((tag) => model.tags.includes(tag) || model.library_name === tag) ?? null);
-  const mine = $derived(live.byModel.get(model.id));
+  const dataset = $derived(model.kind === 'dataset');
+  const task = $derived(dataset ? (tagValues(model.tags, 'task_categories')[0] ?? null) : model.pipeline_tag);
+  const format = $derived(dataset ? (tagValues(model.tags, 'format')[0] ?? null) : (FORMATS.find((tag) => model.tags.includes(tag) || model.library_name === tag) ?? null));
+  const rows = $derived(dataset ? rowsOf(model.tags) : null);
+  const mine = $derived(live.byRepo.get(repoKey(model.kind, model.id)));
   const active = $derived(mine?.active ?? null);
   const badge = $derived.by(() => {
     if (!active) return null;
@@ -37,7 +42,7 @@
 <article class="card model-card relative flex h-full flex-col gap-2.5 px-4 py-3">
   <div class="flex items-start gap-2">
     <h3 class="line-clamp-2 min-w-0 flex-1 text-[0.95rem] leading-snug [overflow-wrap:anywhere]">
-      <a class="stretch" href={href.model(model.id)}><ModelName id={model.id} /></a>
+      <a class="stretch" href={href.repo(model.kind, model.id)}><ModelName id={model.id} /></a>
     </h3>
     {#if model.gated || model.private}
       <span class="mt-0.5 inline-flex shrink-0 items-center gap-1 text-xs text-ink-3">
@@ -46,8 +51,9 @@
     {/if}
   </div>
   <div class="mt-auto flex flex-wrap items-center gap-x-3.5 gap-y-1 text-sm text-ink-2">
-    {#if model.pipeline_tag}<TaskTag tag={model.pipeline_tag} bare />{/if}
+    {#if task}<TaskTag tag={task} bare />{/if}
     {#if format}<FormatTag tag={format} bare />{/if}
+    {#if rows}<span class="nums">{S.model.rowCount(rows)}</span>{/if}
     {#if badge && active}
       <span class="nums inline-flex items-center gap-1.5 font-semibold {active.state === 'failed' ? 'text-danger' : 'text-sun-ink'}">
         <RayDial size={18} value={active.done_bytes / Math.max(1, active.total_bytes)} tone={active.state === 'failed' ? 'danger' : active.state === 'paused' ? 'muted' : 'sun'} />{badge}

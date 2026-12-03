@@ -1,5 +1,6 @@
-//! HGDS server library: Hugging Face model downloader core.
+//! HGDS server library: Hugging Face model and dataset downloader core.
 
+pub mod access;
 pub mod api;
 pub mod auth;
 pub mod config;
@@ -11,4 +12,5 @@ pub mod logging;
 pub mod queue;
 pub mod routes;
 pub mod storage;
+pub mod token;
 pub mod web;

@@ -6,13 +6,31 @@
   import FileBox from '@lucide/svelte/icons/file-box';
   import FileCog from '@lucide/svelte/icons/file-cog';
   import Folder from '@lucide/svelte/icons/folder';
+  import FileArchive from '@lucide/svelte/icons/file-archive';
+  import FileAudio from '@lucide/svelte/icons/file-headphone';
+  import FileImage from '@lucide/svelte/icons/file-image';
+  import FileTable from '@lucide/svelte/icons/file-spreadsheet';
+  import FileText from '@lucide/svelte/icons/file-text';
+  import FileVideo from '@lucide/svelte/icons/file-play';
   import { SvelteSet } from 'svelte/reactivity';
-  import type { ModelFile } from '../api/types';
-  import { buildTree, fileKind, visibleRows, type FileSort } from '../files';
+  import type { ModelFile, RepoKind } from '../api/types';
+  import { dataKind } from '../datasets';
+  import { buildTree, countSelected, fileKind, visibleRows, type FileSort } from '../files';
   import { bytes } from '../format';
   import { S } from '../strings';
 
-  let { files, selected }: { files: ModelFile[]; selected: SvelteSet<string> } = $props();
+  let {
+    files,
+    selected,
+    kind,
+    onselect,
+  }: {
+    files: ModelFile[];
+    selected: ReadonlySet<string>;
+    kind: RepoKind;
+    /** Gets a new set. A set that tells its readers about every path is slow with thousands of files. */
+    onselect: (selected: ReadonlySet<string>) => void;
+  } = $props();
 
   const PAGE = 300;
   const MANY = 200;
@@ -26,20 +44,27 @@
   const needle = $derived(filter.trim().toLowerCase());
   const shown = $derived(needle ? files.filter((file) => file.path.toLowerCase().includes(needle)) : files);
   const openByDefault = $derived(files.length <= MANY || needle !== '');
-  const tree = $derived(buildTree(shown, sort, descending));
+  const tree = $derived(buildTree(shown, sort, descending, files.length > MANY));
   const rows = $derived(visibleRows(tree, (path) => openByDefault !== toggled.has(path)));
+  const chosen = $derived(countSelected(shown, selected));
 
-  function coverage(list: ModelFile[]): 'all' | 'some' | 'none' {
-    let n = 0;
-    for (const file of list) if (selected.has(file.path)) n += 1;
-    return n === 0 ? 'none' : n === list.length ? 'all' : 'some';
+  $effect(() => {
+    void needle;
+    limit = PAGE;
+  });
+
+  function coverage(path: string, total: number): 'all' | 'some' | 'none' {
+    const n = chosen.get(path) ?? 0;
+    return n === 0 ? 'none' : n === total ? 'all' : 'some';
   }
 
   function setAll(list: ModelFile[], on: boolean) {
+    const next = new Set(selected);
     for (const file of list) {
-      if (on) selected.add(file.path);
-      else selected.delete(file.path);
+      if (on) next.add(file.path);
+      else next.delete(file.path);
     }
+    onselect(next);
   }
 
   // Shift + click selects everything between two files.
@@ -62,9 +87,18 @@
     }
   }
 
-  const allState = $derived(coverage(shown));
-  const icons = { safetensors: FileBox, gguf: FileBox, projector: FileBox, weights: FileBox, config: FileCog, tokenizer: FileCog, support: FileIcon, other: FileIcon };
-  const tones: Record<string, string> = { safetensors: 'text-ok', gguf: 'text-tag-multi', projector: 'text-tag-multi', weights: 'text-sun-ink', config: 'text-tag-text', tokenizer: 'text-tag-text' };
+  const allState = $derived(coverage('', shown.length));
+  const MODEL_ICONS = { safetensors: FileBox, gguf: FileBox, projector: FileBox, weights: FileBox, config: FileCog, tokenizer: FileCog, support: FileIcon, other: FileIcon };
+  const DATA_ICONS = { parquet: FileTable, csv: FileTable, json: FileTable, arrow: FileTable, text: FileText, image: FileImage, audio: FileAudio, video: FileVideo, archive: FileArchive, doc: FileText, other: FileIcon };
+  const TONES: Record<string, string> = {
+    safetensors: 'text-ok', gguf: 'text-tag-multi', projector: 'text-tag-multi', weights: 'text-sun-ink', config: 'text-tag-text', tokenizer: 'text-tag-text',
+    parquet: 'text-ok', csv: 'text-ok', json: 'text-ok', arrow: 'text-ok', text: 'text-tag-text', image: 'text-tag-vision', video: 'text-tag-vision', audio: 'text-tag-audio', archive: 'text-sun-ink',
+  };
+  function look(path: string, size: number) {
+    const type = kind === 'dataset' ? dataKind(path) : fileKind(path, size);
+    const Icon = kind === 'dataset' ? DATA_ICONS[type as keyof typeof DATA_ICONS] : MODEL_ICONS[type as keyof typeof MODEL_ICONS];
+    return { Icon, tone: TONES[type] ?? 'text-ink-3' };
+  }
 </script>
 
 {#snippet head(column: FileSort, label: string)}
@@ -102,7 +136,7 @@
     </thead>
     <tbody>
       {#each rows.slice(0, limit) as { node, depth } (node.type + node.path)}
-        {@const folderState = node.type === 'folder' ? coverage(node.files) : null}
+        {@const folderState = node.type === 'folder' ? coverage(node.path, node.files.length) : null}
         <tr class={['row border-t border-line', node.type === 'file' && selected.has(node.path) && 'is-on']}>
           <td class="py-0 pl-4">
             {#if node.type === 'folder'}
@@ -143,10 +177,9 @@
                   <span class="ml-1 shrink-0 text-xs text-ink-3 max-sm:hidden">{S.model.filesIn(node.files.length)}</span>
                 </button>
               {:else}
-                {@const kind = fileKind(node.path, node.size)}
-                {@const Icon = icons[kind]}
+                {@const { Icon, tone } = look(node.path, node.size)}
                 <label for="file-{node.path}" class="flex min-h-9 min-w-0 flex-1 cursor-pointer items-center gap-1.5 pr-2">
-                  <Icon size={16} class="shrink-0 {tones[kind] ?? 'text-ink-3'}" aria-hidden="true" />
+                  <Icon size={16} class="shrink-0 {tone}" aria-hidden="true" />
                   <span class="min-w-0 py-1.5 font-mono text-xs [overflow-wrap:anywhere]">{node.name}</span>
                 </label>
               {/if}

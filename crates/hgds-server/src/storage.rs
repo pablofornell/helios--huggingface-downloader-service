@@ -23,6 +23,7 @@ use serde::Serialize;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::api::{ApiError, ErrorCode};
+use crate::db::RepoKind;
 
 pub const MARKER: &str = ".hgds-root";
 pub const TEMP_DIR: &str = ".hgds";
@@ -215,7 +216,13 @@ pub fn normalize_root(raw: &str) -> Result<String, StorageError> {
     }
 }
 
-/// Checks a path from a repository (or a model id) that will be created below the root.
+/// The folders of a repository below the download root: all that is written there
+/// goes through this.
+pub(crate) fn repo_dirs(kind: RepoKind, id: &str) -> impl Iterator<Item = &str> {
+    kind.folder().into_iter().chain(id.split('/'))
+}
+
+/// Checks a path from a repository (or the folder of one) that will be created below the root.
 /// Backslashes are refused: they are separators on SMB servers.
 pub fn check_repo_path(path: &str) -> Result<(), StorageError> {
     let bad = || StorageError::InvalidPath(format!("Unsafe file path {path:?}."));
@@ -977,6 +984,15 @@ mod tests {
         ] {
             assert!(normalize_root(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn repo_folders() {
+        let dirs = |kind, id| repo_dirs(kind, id).collect::<Vec<_>>().join("/");
+        assert_eq!(dirs(RepoKind::Model, "org/name"), "org/name");
+        assert_eq!(dirs(RepoKind::Model, "gpt2"), "gpt2");
+        assert_eq!(dirs(RepoKind::Dataset, "org/name"), "datasets/org/name");
+        assert_eq!(dirs(RepoKind::Dataset, "squad"), "datasets/squad");
     }
 
     #[test]

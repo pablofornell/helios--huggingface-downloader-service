@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::api_app::{Api, eventually_async, expect_error, status_json};
 use crate::support::{COMMIT, MODEL, Reply, data, eventually, file, one_file};
 
-const JOB_KEYS: [&str; 18] = [
+const JOB_KEYS: [&str; 19] = [
     "commit",
     "created_at",
     "destination",
@@ -20,6 +20,7 @@ const JOB_KEYS: [&str; 18] = [
     "files_done",
     "finished_at",
     "id",
+    "kind",
     "model_id",
     "revision",
     "root",

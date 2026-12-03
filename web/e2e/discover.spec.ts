@@ -33,7 +33,7 @@ test('search, sort and filters are kept in the address', async ({ page }) => {
 test('owner/name and links open the model page', async ({ page }) => {
   await open(page);
   await page.getByLabel(box).fill('northwind/Aurora-30B-Instruct');
-  await expect(page.getByRole('link', { name: 'Open northwind/Aurora-30B-Instruct' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Open model northwind/Aurora-30B-Instruct' })).toBeVisible();
   await page.keyboard.press('Enter');
   await expect(page).toHaveURL(/#\/model\/northwind\/Aurora-30B-Instruct$/);
   await page.goBack();
@@ -51,12 +51,12 @@ test('a pasted link opens at once', async ({ page, context }) => {
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('fjord/rerank-fjord-m');
 });
 
-test('links that are not models are explained', async ({ page }) => {
+test('links that are no model and no dataset are explained', async ({ page }) => {
   await open(page);
-  await page.getByLabel(box).fill('https://huggingface.co/datasets/a/b');
-  await expect(page.getByText('That is a dataset link.')).toBeVisible();
+  await page.getByLabel(box).fill('https://huggingface.co/spaces/a/b');
+  await expect(page.getByText('That is a Space, which is not supported.')).toBeVisible();
   await page.getByLabel(box).fill('https://example.com/a/b');
-  await expect(page.getByText('That link is not a Hugging Face model.')).toBeVisible();
+  await expect(page.getByText('That link is not supported.')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Search', exact: true })).toBeDisabled();
 });
 
@@ -99,4 +99,12 @@ test('back returns to the same list and place', async ({ page }) => {
   await page.goBack();
   await expect(page.getByTestId('models').getByRole('article')).toHaveCount(40);
   expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(1000);
+});
+
+test('a page of an owner opens no model', async ({ page }) => {
+  await open(page);
+  await page.getByLabel(/Search models/).last().fill('https://huggingface.co/northwind/viewer');
+  await expect(page.getByText('That link is not supported.')).toBeVisible();
+  await page.keyboard.press('Enter');
+  await expect(page).not.toHaveURL(/#\/model\//);
 });

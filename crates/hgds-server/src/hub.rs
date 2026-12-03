@@ -1,23 +1,27 @@
-//! Hugging Face Hub client: model search, pinned model info and download URLs.
+//! Hugging Face Hub client: search, pinned info and download URLs of models and
+//! datasets ("repository" means either).
 //!
 //! The access token is attached only to requests whose URL has the same origin
 //! as the configured Hub base, and is marked sensitive so it never shows up in
-//! debug output. Nothing here logs request headers.
+//! debug output. Nothing here logs request headers. The token can change at any
+//! time; all clones of the client use the new one for their next request.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, LINK, RETRY_AFTER};
-use reqwest::{RequestBuilder, StatusCode};
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, LINK, LOCATION, RETRY_AFTER};
+use reqwest::{RequestBuilder, Response, StatusCode, redirect};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use url::Url;
 
+use crate::access::Json;
 use crate::config::Secret;
+use crate::db::RepoKind;
 
 /// Results per search page.
 pub const SEARCH_PAGE_SIZE: usize = 30;
@@ -26,6 +30,8 @@ const MAX_TAG_LEN: usize = 64;
 const MAX_CURSOR_LEN: usize = 2048;
 const MAX_ID_SEGMENT_LEN: usize = 96;
 const MAX_REVISION_LEN: usize = 255;
+const WHOAMI_BODY_CAP: u64 = 1024 * 1024;
+const MAX_USER_LEN: usize = 200;
 const SEARCH_BODY_CAP: u64 = 8 * 1024 * 1024;
 const INFO_BODY_CAP: u64 = 64 * 1024 * 1024;
 const CACHE_MAX_ENTRIES: usize = 64;
@@ -34,17 +40,17 @@ const MAX_RETRY_AFTER_SECS: u64 = 3600;
 
 /// Fields the contract needs from the list endpoint (`expand` limits the
 /// answer to exactly these).
-const SEARCH_FIELDS: [&str; 9] = [
+const SEARCH_FIELDS: [&str; 7] = [
     "author",
     "downloads",
     "likes",
     "lastModified",
-    "pipeline_tag",
-    "library_name",
     "tags",
     "gated",
     "private",
 ];
+/// The Hub refuses a list of datasets with these.
+const MODEL_SEARCH_FIELDS: [&str; 2] = ["pipeline_tag", "library_name"];
 
 /// Everything except unreserved characters is escaped, so "/" becomes `%2F`.
 const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -57,9 +63,15 @@ const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
 pub enum HubError {
     #[error("{0}")]
     Invalid(String),
-    #[error("Hugging Face denied access: the model is gated or private, or a token is needed.")]
+    #[error(
+        "Hugging Face denied access: the repository is gated or private, or a token is needed."
+    )]
     Forbidden,
-    #[error("Hugging Face does not know this model or revision.")]
+    #[error(
+        "Hugging Face refused the request for access. Check the answers, or ask on the page of the repository."
+    )]
+    Refused,
+    #[error("Hugging Face does not know this repository or revision.")]
     NotFound,
     #[error("Hugging Face is rate limiting requests; retry in {retry_after_secs} s.")]
     RateLimited { retry_after_secs: u64 },
@@ -118,16 +130,48 @@ fn retry_after_secs(headers: &HeaderMap) -> u64 {
         .clamp(1, MAX_RETRY_AFTER_SECS)
 }
 
+impl RepoKind {
+    /// The name of its part of the Hub API.
+    fn api(self) -> &'static str {
+        match self {
+            Self::Model => "models",
+            Self::Dataset => "datasets",
+        }
+    }
+
+    /// What comes before the id, on the Hub pages and in the download folder.
+    pub(crate) fn folder(self) -> Option<&'static str> {
+        match self {
+            Self::Model => None,
+            Self::Dataset => Some("datasets"),
+        }
+    }
+}
+
 // ---- validation ----
 
 fn is_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
 }
 
+/// The id of a repository. The folder of the datasets is not free for a model; some
+/// file systems ignore the case of names.
+pub fn validate_id(kind: RepoKind, id: &str) -> Result<(), HubError> {
+    validate_model_id(id)?;
+    let owner = id.split('/').next().unwrap_or(id);
+    let datasets = RepoKind::Dataset.folder();
+    if kind == RepoKind::Model && datasets.is_some_and(|d| owner.eq_ignore_ascii_case(d)) {
+        return Err(HubError::Invalid(format!(
+            "Invalid model id {id:?}: the first part must not be \"datasets\"."
+        )));
+    }
+    Ok(())
+}
+
 /// `name` or `owner/name`; segments use `[A-Za-z0-9._-]`, never start with a
 /// dot and never contain `..`.
-pub fn validate_model_id(id: &str) -> Result<(), HubError> {
-    let bad = || HubError::Invalid(format!("Invalid model id {id:?}."));
+fn validate_model_id(id: &str) -> Result<(), HubError> {
+    let bad = || HubError::Invalid(format!("Invalid id {id:?}."));
     let segments: Vec<&str> = id.split('/').collect();
     if segments.len() > 2 || id.contains("..") {
         return Err(bad());
@@ -238,6 +282,7 @@ impl Sort {
 
 #[derive(Debug, Clone, Default)]
 pub struct SearchParams {
+    pub kind: RepoKind,
     pub q: Option<String>,
     pub sort: Sort,
     pub task: Option<String>,
@@ -247,6 +292,7 @@ pub struct SearchParams {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelSummary {
+    pub kind: RepoKind,
     pub id: String,
     pub author: Option<String>,
     pub downloads: u64,
@@ -278,8 +324,38 @@ pub struct ModelFile {
     pub sha256: Option<String>,
 }
 
+/// Who answers a request for access: the Hub at once, or the authors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GateMode {
+    Auto,
+    Manual,
+}
+
+/// What the Hub says about access to a repository.
+pub struct AccessInfo {
+    pub kind: RepoKind,
+    /// The current id; the Hub also answers to the old id of a renamed repository.
+    pub id: String,
+    pub gated: Option<GateMode>,
+    /// The metadata of the card.
+    pub card: Json,
+    pub files: Vec<String>,
+}
+
+/// Whether the token may download a file of a gated repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileAccess {
+    Granted,
+    NotAsked,
+    Pending,
+    Rejected,
+    Unknown,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelInfo {
+    pub kind: RepoKind,
     pub id: String,
     pub author: Option<String>,
     pub commit: String,
@@ -315,6 +391,13 @@ impl Gated {
             Self::Flag(b) => *b,
             Self::Mode(m) => m != "false",
             Self::Absent => false,
+        }
+    }
+
+    fn mode(&self) -> Option<GateMode> {
+        match self {
+            Self::Mode(m) if m == "auto" => Some(GateMode::Auto),
+            other => other.is_gated().then_some(GateMode::Manual),
         }
     }
 }
@@ -380,6 +463,23 @@ struct RawLfs {
     sha256: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawAccess {
+    id: String,
+    #[serde(default)]
+    gated: Gated,
+    #[serde(default)]
+    card_data: Json,
+    #[serde(default)]
+    siblings: Vec<RawName>,
+}
+
+#[derive(Deserialize)]
+struct RawName {
+    rfilename: String,
+}
+
 /// Normalizes a Hub timestamp ("...:37.000Z") to second precision; `None` if unparsable.
 fn normalize_time(raw: Option<String>) -> Option<String> {
     let t = OffsetDateTime::parse(raw.as_deref()?, &Rfc3339).ok()?;
@@ -387,15 +487,17 @@ fn normalize_time(raw: Option<String>) -> Option<String> {
 }
 
 impl RawSummary {
-    fn into_summary(self) -> ModelSummary {
+    fn into_summary(self, kind: RepoKind) -> ModelSummary {
+        let model_only = |v: Option<String>| v.filter(|_| kind == RepoKind::Model);
         ModelSummary {
+            kind,
             id: self.id,
             author: self.author,
             downloads: self.downloads,
             likes: self.likes,
             last_modified: normalize_time(self.last_modified),
-            pipeline_tag: self.pipeline_tag,
-            library_name: self.library_name,
+            pipeline_tag: model_only(self.pipeline_tag),
+            library_name: model_only(self.library_name),
             tags: self.tags,
             gated: self.gated.is_gated(),
             private: self.private,
@@ -404,8 +506,9 @@ impl RawSummary {
 }
 
 impl RawInfo {
-    fn into_info(self, revision: &str) -> Result<ModelInfo, HubError> {
-        validate_model_id(&self.id).map_err(|_| unexpected())?;
+    fn into_info(self, kind: RepoKind, revision: &str) -> Result<ModelInfo, HubError> {
+        let model_only = |v: Option<String>| v.filter(|_| kind == RepoKind::Model);
+        validate_id(kind, &self.id).map_err(|_| unexpected())?;
         if !is_hex(&self.sha, 40) {
             return Err(unexpected());
         }
@@ -434,6 +537,7 @@ impl RawInfo {
             .find_map(|t| t.strip_prefix("license:"))
             .map(str::to_owned);
         Ok(ModelInfo {
+            kind,
             id: self.id,
             author: self.author,
             commit: self.sha.to_ascii_lowercase(),
@@ -441,8 +545,8 @@ impl RawInfo {
             downloads: self.downloads,
             likes: self.likes,
             last_modified: normalize_time(self.last_modified),
-            pipeline_tag: self.pipeline_tag,
-            library_name: self.library_name,
+            pipeline_tag: model_only(self.pipeline_tag),
+            library_name: model_only(self.library_name),
             license,
             tags: self.tags,
             gated: self.gated.is_gated(),
@@ -455,19 +559,27 @@ impl RawInfo {
 
 // ---- cache ----
 
-/// Small bounded cache of model info keyed by (id, revision).
+type InfoKey = (RepoKind, String, String);
+
+/// Small bounded cache of info keyed by (kind, id, revision).
 struct InfoCache {
     ttl: Duration,
-    entries: HashMap<(String, String), (Instant, Arc<ModelInfo>)>,
+    /// Counts the changes of the token: info that was asked for before a change
+    /// may belong to another account.
+    epoch: u64,
+    entries: HashMap<InfoKey, (Instant, Arc<ModelInfo>)>,
 }
 
 impl InfoCache {
-    fn get(&self, key: &(String, String), now: Instant) -> Option<Arc<ModelInfo>> {
+    fn get(&self, key: &InfoKey, now: Instant) -> Option<Arc<ModelInfo>> {
         let (at, info) = self.entries.get(key)?;
         (now.duration_since(*at) < self.ttl).then(|| Arc::clone(info))
     }
 
-    fn put(&mut self, key: (String, String), info: Arc<ModelInfo>, now: Instant) {
+    fn put(&mut self, epoch: u64, key: InfoKey, info: Arc<ModelInfo>, now: Instant) {
+        if epoch != self.epoch {
+            return;
+        }
         let ttl = self.ttl;
         self.entries
             .retain(|_, (at, _)| now.duration_since(*at) < ttl);
@@ -482,6 +594,11 @@ impl InfoCache {
             }
         }
         self.entries.insert(key, (now, info));
+    }
+
+    fn forget(&mut self) {
+        self.epoch += 1;
+        self.entries.clear();
     }
 }
 
@@ -504,10 +621,53 @@ impl Default for HubOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TokenSource {
+    Ui,
+    Env,
+}
+
+/// Where the current token comes from, and whose it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub source: TokenSource,
+    pub user: Option<String>,
+}
+
+/// A token that is ready to be sent.
+#[derive(Debug)]
+pub struct Credential {
+    header: HeaderValue,
+    account: Account,
+}
+
+impl Credential {
+    pub fn set_user(&mut self, user: String) {
+        self.account.user = Some(user);
+    }
+
+    pub fn new(
+        token: &Secret,
+        source: TokenSource,
+        user: Option<String>,
+    ) -> Result<Self, HubError> {
+        let mut header = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
+            .map_err(|_| HubError::Setup("the token has invalid characters".to_owned()))?;
+        header.set_sensitive(true);
+        Ok(Self {
+            header,
+            account: Account { source, user },
+        })
+    }
+}
+
 struct Inner {
     base: Url,
-    token: Option<HeaderValue>,
+    credential: RwLock<Option<Credential>>,
     api: reqwest::Client,
+    /// Like `api`, but does not follow redirects.
+    direct: reqwest::Client,
     download: reqwest::Client,
     cache: Mutex<InfoCache>,
 }
@@ -528,22 +688,23 @@ impl HubClient {
         token: Option<&Secret>,
         options: HubOptions,
     ) -> Result<Self, HubError> {
-        let token = token
-            .map(|t| {
-                let mut v = HeaderValue::from_str(&format!("Bearer {}", t.expose()))
-                    .map_err(|_| HubError::Setup("HF_TOKEN has invalid characters".to_owned()))?;
-                v.set_sensitive(true);
-                Ok::<_, HubError>(v)
-            })
-            .transpose()?;
+        let credential = token
+            .map(|t| Credential::new(t, TokenSource::Env, None))
+            .transpose()
+            .map_err(|_| HubError::Setup("HF_TOKEN has invalid characters".to_owned()))?;
         let user_agent = concat!("hgds/", env!("CARGO_PKG_VERSION"));
         let setup = |e: reqwest::Error| HubError::Setup(e.without_url().to_string());
-        let api = reqwest::Client::builder()
-            .user_agent(user_agent)
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(options.api_timeout)
+        let api = || {
+            reqwest::Client::builder()
+                .user_agent(user_agent)
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(options.api_timeout)
+        };
+        let direct = api()
+            .redirect(redirect::Policy::none())
             .build()
             .map_err(setup)?;
+        let api = api().build().map_err(setup)?;
         // No total timeout: file bodies are streamed for a long time. A stalled
         // connection still fails through the read timeout.
         let download = reqwest::Client::builder()
@@ -555,19 +716,58 @@ impl HubClient {
         Ok(Self {
             inner: Arc::new(Inner {
                 base,
-                token,
+                credential: RwLock::new(credential),
                 api,
+                direct,
                 download,
                 cache: Mutex::new(InfoCache {
                     ttl: options.cache_ttl,
+                    epoch: 0,
                     entries: HashMap::new(),
                 }),
             }),
         })
     }
 
+    /// Uses another token from now on, in all clones of this client. Requests that
+    /// are already sent keep the old one.
+    pub fn set_credential(&self, credential: Option<Credential>) {
+        *self
+            .inner
+            .credential
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = credential;
+        // After the change: info with the old token always has an old epoch.
+        self.cache().forget();
+    }
+
+    /// The account of the current token; `None` without a token.
+    pub fn account(&self) -> Option<Account> {
+        self.credential().as_ref().map(|c| c.account.clone())
+    }
+
+    fn credential(&self) -> std::sync::RwLockReadGuard<'_, Option<Credential>> {
+        self.inner
+            .credential
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn base_str(&self) -> &str {
         self.inner.base.as_str().trim_end_matches('/')
+    }
+
+    /// The page of a repository on the Hub.
+    pub fn page_url(&self, kind: RepoKind, id: &str) -> String {
+        let folder = kind.folder().map(|f| format!("/{f}")).unwrap_or_default();
+        format!("{}{folder}/{}", self.base_str(), encode_path(id))
+    }
+
+    /// `{base}/api/models/{id}` or `{base}/api/datasets/{id}`, and what follows.
+    fn api_url(&self, kind: RepoKind, id: &str, rest: &str) -> Result<Url, HubError> {
+        let (base, api, id) = (self.base_str(), kind.api(), encode_path(id));
+        Url::parse(&format!("{base}/api/{api}/{id}{rest}"))
+            .map_err(|_| HubError::Invalid("Invalid URL of a repository.".to_owned()))
     }
 
     fn same_origin_as_base(&self, url: &Url) -> bool {
@@ -586,24 +786,30 @@ impl HubClient {
     }
 
     fn with_token(&self, rb: RequestBuilder, url: &Url) -> RequestBuilder {
-        match &self.inner.token {
-            Some(t) if self.same_origin_as_base(url) => rb.header(AUTHORIZATION, t.clone()),
+        match &*self.credential() {
+            Some(c) if self.same_origin_as_base(url) => rb.header(AUTHORIZATION, c.header.clone()),
             _ => rb,
         }
     }
 
-    /// URL of a file at a revision (use the pinned commit): `{base}/{id}/resolve/{rev}/{path}`.
+    /// URL of a file at a revision (use the pinned commit): `{page}/resolve/{rev}/{path}`.
     /// The revision is one segment (`/` becomes `%2F`); the path is encoded per segment.
-    pub fn resolve_url(&self, model_id: &str, revision: &str, path: &str) -> Result<Url, HubError> {
-        validate_model_id(model_id)?;
+    /// Only the shape of the id is checked, so that stored jobs always work.
+    pub fn resolve_url(
+        &self,
+        kind: RepoKind,
+        id: &str,
+        revision: &str,
+        path: &str,
+    ) -> Result<Url, HubError> {
+        validate_model_id(id)?;
         validate_revision(revision)?;
         if !validate_file_path(path) {
             return Err(HubError::Invalid(format!("Invalid file path {path:?}.")));
         }
         let url = format!(
-            "{}/{}/resolve/{}/{}",
-            self.base_str(),
-            encode_path(model_id),
+            "{}/resolve/{}/{}",
+            self.page_url(kind, id),
             encode_segment(revision),
             encode_path(path)
         );
@@ -626,22 +832,137 @@ impl HubClient {
             return Err(HubError::from_status(status, resp.headers()));
         }
         let headers = resp.headers().clone();
-        if resp.content_length().is_some_and(|l| l > body_cap) {
-            return Err(unexpected());
-        }
-        let mut body = Vec::new();
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| HubError::from_transport(&e))?;
-            if (body.len() + chunk.len()) as u64 > body_cap {
-                return Err(unexpected());
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok((body.into(), headers))
+        Ok((read_body(resp, body_cap).await?, headers))
     }
 
-    /// Lists models. Paging is by the Hub's opaque cursor.
+    /// The user name of a token that is not in use yet; `None` when the Hub
+    /// refuses the token.
+    pub async fn whoami(&self, candidate: &Credential) -> Result<Option<String>, HubError> {
+        #[derive(Deserialize)]
+        struct Raw {
+            name: String,
+        }
+        // Built from the base and without redirects: the token stays on the Hub.
+        let resp = self
+            .inner
+            .direct
+            .get(format!("{}/api/whoami-v2", self.base_str()))
+            .header(ACCEPT, "application/json")
+            .header(AUTHORIZATION, candidate.header.clone())
+            .send()
+            .await
+            .map_err(|e| HubError::from_transport(&e))?;
+        let status = resp.status();
+        match status.as_u16() {
+            200..=299 => {}
+            400 | 401 | 403 => return Ok(None),
+            429 => return Err(HubError::from_status(status, resp.headers())),
+            code => {
+                return Err(HubError::Unavailable(format!(
+                    "Hugging Face answered with status {code}."
+                )));
+            }
+        }
+        let body = read_body(resp, WHOAMI_BODY_CAP).await?;
+        let raw: Raw = serde_json::from_slice(&body).map_err(|_| unexpected())?;
+        if raw.name.is_empty()
+            || raw.name.len() > MAX_USER_LEN
+            || raw.name.chars().any(char::is_control)
+        {
+            return Err(unexpected());
+        }
+        Ok(Some(raw.name))
+    }
+
+    /// The gate and the card; always asks the Hub.
+    pub async fn access_info(&self, kind: RepoKind, id: &str) -> Result<AccessInfo, HubError> {
+        validate_id(kind, id)?;
+        let url = self.api_url(kind, id, "")?;
+        let (body, _) = self.get(url, INFO_BODY_CAP).await?;
+        let raw: RawAccess = serde_json::from_slice(&body).map_err(|_| unexpected())?;
+        validate_id(kind, &raw.id).map_err(|_| unexpected())?;
+        Ok(AccessInfo {
+            kind,
+            gated: raw.gated.mode(),
+            id: raw.id,
+            card: raw.card_data,
+            files: raw.siblings.into_iter().map(|s| s.rfilename).collect(),
+        })
+    }
+
+    /// Asks the Hub for a file, without its body and without going to the CDN.
+    pub async fn file_access(&self, kind: RepoKind, id: &str, path: &str) -> FileAccess {
+        let Ok(url) = self.resolve_url(kind, id, "main", path) else {
+            return FileAccess::Unknown;
+        };
+        let rb = self.inner.direct.head(url.clone());
+        let Ok(resp) = self.with_token(rb, &url).send().await else {
+            return FileAccess::Unknown;
+        };
+        match resp.status().as_u16() {
+            200..=299 => FileAccess::Granted,
+            300..=399 if !self.leads_to_login(&url, resp.headers()) => FileAccess::Granted,
+            401 | 403 => refused_access(resp.headers()),
+            _ => FileAccess::Unknown,
+        }
+    }
+
+    /// Sends the answers of an access form. The Hub takes them with a redirect to the
+    /// page of the repository. No other redirect counts, and 307 and 308 ask to send
+    /// the answers once more.
+    pub async fn ask_access<T: Serialize>(
+        &self,
+        kind: RepoKind,
+        id: &str,
+        answers: &T,
+    ) -> Result<(), HubError> {
+        validate_id(kind, id)?;
+        let url = Url::parse(&format!("{}/ask-access", self.page_url(kind, id)))
+            .map_err(|_| HubError::Invalid("Invalid URL of a repository.".to_owned()))?;
+        let rb = self
+            .inner
+            .direct
+            .post(url.clone())
+            .header(ACCEPT, "application/json")
+            .json(answers);
+        let resp = self
+            .with_token(rb, &url)
+            .send()
+            .await
+            .map_err(|e| HubError::from_transport(&e))?;
+        let status = resp.status();
+        match status.as_u16() {
+            200..=299 => Ok(()),
+            300..=399 if self.leads_to_login(&url, resp.headers()) => Err(HubError::Refused),
+            301..=303 if self.leads_to_page(kind, id, &url, resp.headers()) => Ok(()),
+            300..=399 => Err(unexpected()),
+            404 | 408 | 429 => Err(HubError::from_status(status, resp.headers())),
+            400..=499 => Err(HubError::Refused),
+            _ => Err(HubError::from_status(status, resp.headers())),
+        }
+    }
+
+    fn leads_to_page(&self, kind: RepoKind, id: &str, from: &Url, headers: &HeaderMap) -> bool {
+        let page = Url::parse(&self.page_url(kind, id));
+        location(from, headers)
+            .zip(page.ok())
+            .is_some_and(|(target, page)| {
+                self.same_origin_as_base(&target)
+                    && target.path().trim_end_matches('/') == page.path()
+            })
+    }
+
+    /// The Hub sends clients that it does not know to its login page.
+    fn leads_to_login(&self, from: &Url, headers: &HeaderMap) -> bool {
+        location(from, headers).is_some_and(|target| {
+            let base = self.inner.base.path().trim_end_matches('/');
+            let page = target.path().strip_prefix(base).unwrap_or(target.path());
+            self.same_origin_as_base(&target)
+                && matches!(page.trim_end_matches('/'), "/login" | "/join")
+        })
+    }
+
+    /// Lists repositories. Paging is by the Hub's opaque cursor.
     pub async fn search(&self, p: &SearchParams) -> Result<SearchPage, HubError> {
         let q = p.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
         if let Some(q) = q
@@ -661,7 +982,8 @@ impl HubClient {
             return Err(HubError::Invalid("Invalid cursor.".to_owned()));
         }
 
-        let mut url = Url::parse(&format!("{}/api/models", self.base_str()))
+        let is_model = p.kind == RepoKind::Model;
+        let mut url = Url::parse(&format!("{}/api/{}", self.base_str(), p.kind.api()))
             .map_err(|_| HubError::Setup("invalid Hub base URL".to_owned()))?;
         {
             let mut qp = url.query_pairs_mut();
@@ -671,13 +993,18 @@ impl HubClient {
             qp.append_pair("sort", p.sort.hub_value());
             qp.append_pair("direction", "-1");
             qp.append_pair("limit", &SEARCH_PAGE_SIZE.to_string());
-            if let Some(t) = &p.task {
-                qp.append_pair("pipeline_tag", t);
-            }
-            if let Some(l) = &p.library {
-                qp.append_pair("filter", l);
-            }
-            for field in SEARCH_FIELDS {
+            match &p.task {
+                Some(t) if is_model => qp.append_pair("pipeline_tag", t),
+                Some(t) => qp.append_pair("filter", &format!("task_categories:{t}")),
+                None => &mut qp,
+            };
+            match &p.library {
+                Some(l) if is_model => qp.append_pair("filter", l),
+                Some(l) => qp.append_pair("filter", &format!("format:{l}")),
+                None => &mut qp,
+            };
+            let more = MODEL_SEARCH_FIELDS.iter().filter(|_| is_model);
+            for field in SEARCH_FIELDS.iter().chain(more) {
                 qp.append_pair("expand", field);
             }
             if let Some(c) = &p.cursor {
@@ -689,16 +1016,21 @@ impl HubClient {
         let raw: Vec<RawSummary> = serde_json::from_slice(&body).map_err(|_| unexpected())?;
         let next_cursor = next_cursor(&headers)?;
         Ok(SearchPage {
-            items: raw.into_iter().map(RawSummary::into_summary).collect(),
+            items: raw.into_iter().map(|r| r.into_summary(p.kind)).collect(),
             next_cursor,
         })
     }
 
-    /// Model info pinned to the commit of `revision`, cached for the configured TTL.
-    pub async fn model_info(&self, id: &str, revision: &str) -> Result<Arc<ModelInfo>, HubError> {
-        validate_model_id(id)?;
+    /// Info pinned to the commit of `revision`, cached for the configured TTL.
+    pub async fn model_info(
+        &self,
+        kind: RepoKind,
+        id: &str,
+        revision: &str,
+    ) -> Result<Arc<ModelInfo>, HubError> {
+        validate_id(kind, id)?;
         validate_revision(revision)?;
-        let key = (id.to_owned(), revision.to_owned());
+        let key = (kind, id.to_owned(), revision.to_owned());
         if let Some(hit) = self.cache().get(&key, Instant::now()) {
             return Ok(hit);
         }
@@ -709,26 +1041,27 @@ impl HubClient {
     /// pinning a job to a commit) and refreshes the cache.
     pub async fn model_info_fresh(
         &self,
+        kind: RepoKind,
         id: &str,
         revision: &str,
     ) -> Result<Arc<ModelInfo>, HubError> {
-        validate_model_id(id)?;
+        validate_id(kind, id)?;
         validate_revision(revision)?;
-        self.fetch_info((id.to_owned(), revision.to_owned())).await
+        self.fetch_info((kind, id.to_owned(), revision.to_owned()))
+            .await
     }
 
-    async fn fetch_info(&self, key: (String, String)) -> Result<Arc<ModelInfo>, HubError> {
-        let url = Url::parse(&format!(
-            "{}/api/models/{}/revision/{}?blobs=true",
-            self.base_str(),
-            encode_path(&key.0),
-            encode_segment(&key.1)
-        ))
-        .map_err(|_| HubError::Invalid("Invalid model URL.".to_owned()))?;
+    async fn fetch_info(&self, key: InfoKey) -> Result<Arc<ModelInfo>, HubError> {
+        let (kind, id, revision) = &key;
+        let rest = format!("/revision/{}?blobs=true", encode_segment(revision));
+        let url = self.api_url(*kind, id, &rest)?;
+        // Read before the token is.
+        let epoch = self.cache().epoch;
         let (body, _) = self.get(url, INFO_BODY_CAP).await?;
         let raw: RawInfo = serde_json::from_slice(&body).map_err(|_| unexpected())?;
-        let info = Arc::new(raw.into_info(&key.1)?);
-        self.cache().put(key, Arc::clone(&info), Instant::now());
+        let info = Arc::new(raw.into_info(*kind, revision)?);
+        self.cache()
+            .put(epoch, key, Arc::clone(&info), Instant::now());
         Ok(info)
     }
 
@@ -737,6 +1070,46 @@ impl HubClient {
             .cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+async fn read_body(resp: Response, cap: u64) -> Result<bytes::Bytes, HubError> {
+    if resp.content_length().is_some_and(|l| l > cap) {
+        return Err(unexpected());
+    }
+    let mut body = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| HubError::from_transport(&e))?;
+        if (body.len() + chunk.len()) as u64 > cap {
+            return Err(unexpected());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.into())
+}
+
+/// The target of a redirect.
+fn location(from: &Url, headers: &HeaderMap) -> Option<Url> {
+    from.join(headers.get(LOCATION)?.to_str().ok()?).ok()
+}
+
+/// Why the Hub refuses a file, from its error headers. The message names the
+/// repository: every phrase has a space, which no id has.
+fn refused_access(headers: &HeaderMap) -> FileAccess {
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    if text("x-error-code") != Some("GatedRepo") {
+        return FileAccess::Unknown;
+    }
+    let message = text("x-error-message").unwrap_or("").to_ascii_lowercase();
+    if message.contains("awaiting a review") {
+        FileAccess::Pending
+    } else if message.contains("has been rejected") {
+        FileAccess::Rejected
+    } else if message.contains("is restricted") || message.contains("not in the authorized list") {
+        FileAccess::NotAsked
+    } else {
+        FileAccess::Unknown
     }
 }
 
@@ -802,6 +1175,22 @@ mod tests {
     }
 
     #[test]
+    fn the_folder_of_the_datasets_is_not_free_for_a_model() {
+        for id in ["datasets/x", "Datasets/x", "DATASETS/x", "datasets"] {
+            assert!(validate_id(RepoKind::Model, id).is_err(), "{id}");
+            assert!(validate_id(RepoKind::Dataset, id).is_ok(), "{id}");
+        }
+        for id in ["datasets-org/x", "x/datasets", "dataset/x"] {
+            assert!(validate_id(RepoKind::Model, id).is_ok(), "{id}");
+        }
+        for kind in [RepoKind::Model, RepoKind::Dataset] {
+            for bad in ["", "..", "../x", "x/..", "a/b/c", "datasets/a/b"] {
+                assert!(validate_id(kind, bad).is_err(), "{bad}");
+            }
+        }
+    }
+
+    #[test]
     fn revision_rules() {
         for ok in [
             "main",
@@ -854,28 +1243,50 @@ mod tests {
     fn resolve_url_encodes_each_segment() {
         let c = client("https://hub.example/");
         let u = c
-            .resolve_url("org/name", "refs/pr/1", "dir/my file#1?.bin")
+            .resolve_url(
+                RepoKind::Model,
+                "org/name",
+                "refs/pr/1",
+                "dir/my file#1?.bin",
+            )
             .unwrap();
         assert_eq!(
             u.as_str(),
             "https://hub.example/org/name/resolve/refs%2Fpr%2F1/dir/my%20file%231%3F.bin"
         );
-        let u = c.resolve_url("name", "main", "é/ü.txt").unwrap();
+        let u = c
+            .resolve_url(RepoKind::Model, "name", "main", "é/ü.txt")
+            .unwrap();
         assert_eq!(
             u.as_str(),
             "https://hub.example/name/resolve/main/%C3%A9/%C3%BC.txt"
         );
-        assert!(c.resolve_url("../x", "main", "a").is_err());
-        assert!(c.resolve_url("a/b", "../main", "a").is_err());
-        assert!(c.resolve_url("a/b", "main", "../a").is_err());
+        let u = c
+            .resolve_url(RepoKind::Dataset, "org/name", "main", "year=2007/a.parquet")
+            .unwrap();
+        assert_eq!(
+            u.as_str(),
+            "https://hub.example/datasets/org/name/resolve/main/year%3D2007/a.parquet"
+        );
+        for kind in [RepoKind::Model, RepoKind::Dataset] {
+            assert!(c.resolve_url(kind, "../x", "main", "a").is_err());
+            assert!(c.resolve_url(kind, "a/b", "../main", "a").is_err());
+            assert!(c.resolve_url(kind, "a/b", "main", "../a").is_err());
+        }
     }
 
     #[test]
     fn base_with_path_prefix() {
         let c = client("https://proxy.example/hf/");
         assert_eq!(
-            c.resolve_url("a/b", "main", "f").unwrap().as_str(),
+            c.resolve_url(RepoKind::Model, "a/b", "main", "f")
+                .unwrap()
+                .as_str(),
             "https://proxy.example/hf/a/b/resolve/main/f"
+        );
+        assert_eq!(
+            c.page_url(RepoKind::Dataset, "a/b"),
+            "https://proxy.example/hf/datasets/a/b"
         );
     }
 
@@ -967,37 +1378,43 @@ mod tests {
                 "c".repeat(40)
             ))
             .unwrap()
-            .into_info("main")
+            .into_info(RepoKind::Model, "main")
             .unwrap(),
         );
         let mut cache = InfoCache {
             ttl: Duration::from_secs(60),
+            epoch: 0,
             entries: HashMap::new(),
         };
         let t0 = Instant::now();
-        let key = ("a/b".to_owned(), "main".to_owned());
-        cache.put(key.clone(), Arc::clone(&info), t0);
+        let of = |id: &str| (RepoKind::Model, id.to_owned(), "main".to_owned());
+        let key = of("a/b");
+        cache.put(0, key.clone(), Arc::clone(&info), t0);
         assert!(cache.get(&key, t0 + Duration::from_secs(59)).is_some());
         assert!(cache.get(&key, t0 + Duration::from_secs(60)).is_none());
+        let dataset = (RepoKind::Dataset, "a/b".to_owned(), "main".to_owned());
+        assert!(cache.get(&dataset, t0).is_none());
 
         for i in 0..(CACHE_MAX_ENTRIES * 3) {
             cache.put(
-                (format!("a/m{i}"), "main".to_owned()),
+                0,
+                of(&format!("a/m{i}")),
                 Arc::clone(&info),
                 t0 + Duration::from_millis(i as u64),
             );
             assert!(cache.entries.len() <= CACHE_MAX_ENTRIES);
         }
         // The oldest entries were evicted, the newest kept.
-        let newest = (
-            format!("a/m{}", CACHE_MAX_ENTRIES * 3 - 1),
-            "main".to_owned(),
-        );
+        let newest = of(&format!("a/m{}", CACHE_MAX_ENTRIES * 3 - 1));
         assert!(cache.entries.contains_key(&newest));
-        assert!(
-            !cache
-                .entries
-                .contains_key(&("a/m0".to_owned(), "main".to_owned()))
-        );
+        assert!(!cache.entries.contains_key(&of("a/m0")));
+
+        // A new token: the old entries go, and late answers stay out.
+        cache.forget();
+        assert!(cache.entries.is_empty());
+        cache.put(0, key.clone(), Arc::clone(&info), t0);
+        assert!(cache.get(&key, t0).is_none());
+        cache.put(1, key.clone(), info, t0);
+        assert!(cache.get(&key, t0).is_some());
     }
 }

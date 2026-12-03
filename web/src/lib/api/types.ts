@@ -4,6 +4,7 @@ export type ErrorCode =
   | 'invalid_request'
   | 'invalid_path'
   | 'path_not_allowed'
+  | 'invalid_token'
   | 'unauthorized'
   | 'invalid_password'
   | 'forbidden_origin'
@@ -26,7 +27,12 @@ export type JobErrorCode = ErrorCode | 'hash_mismatch' | 'network';
 
 export type SortKey = 'trending' | 'downloads' | 'likes' | 'modified';
 
+/** An id is unique only together with its kind. */
+export type RepoKind = 'model' | 'dataset';
+
+/** A model or a dataset in the search. A dataset has no `pipeline_tag` and no `library_name`. */
 export interface ModelSummary {
+  kind: RepoKind;
   id: string;
   author: string | null;
   downloads: number;
@@ -72,6 +78,9 @@ export interface JobError {
 
 export interface Job {
   id: string;
+  /** Jobs from before this field are models: see `live`. */
+  kind: RepoKind;
+  /** The id of the model or dataset. */
   model_id: string;
   revision: string;
   commit: string;
@@ -105,10 +114,16 @@ export interface JobDetail extends Job {
   files: JobFile[];
 }
 
+/** `ui`: saved in the interface. `env`: HF_TOKEN of the service. */
+export type TokenSource = 'ui' | 'env';
+
 export interface Settings {
   download_path: string | null;
   parallel_files: number;
   hf_token_set: boolean;
+  /** Missing in the answer of an older server. */
+  hf_token_source?: TokenSource | null;
+  hf_user?: string | null;
   allowed_roots: string[];
   version: string;
 }
@@ -142,3 +157,45 @@ export interface Snapshot {
 }
 
 export type JobAction = 'pause' | 'resume' | 'retry' | 'cancel';
+
+/** The answers that fill in access forms. */
+export interface AccessProfile {
+  first_name: string;
+  last_name: string;
+  email: string;
+  date_of_birth: string;
+  country: string;
+  affiliation: string;
+  job_title: string;
+  website: string;
+  intended_use: string;
+  accept_terms: boolean;
+  custom: { label: string; value: string }[];
+}
+
+export type AccessStatus = 'open' | 'granted' | 'none' | 'pending' | 'rejected' | 'no_token' | 'unknown';
+
+export interface AccessField {
+  name: string;
+  type: 'text' | 'date_picker' | 'country' | 'select' | 'checkbox' | (string & {});
+  options: { label: string; value: string }[];
+  value: string | boolean;
+}
+
+/** `heading`, `prompt`, `description`, `button` and `fields` are written by strangers. */
+export interface Access {
+  kind: RepoKind;
+  id: string;
+  gated: 'auto' | 'manual' | null;
+  status: AccessStatus;
+  heading: string | null;
+  prompt: string | null;
+  description: string | null;
+  button: string | null;
+  fields: AccessField[];
+  page_url: string;
+  /** Names the terms and fields of this answer. The request sends it back. */
+  form_id: string;
+}
+
+export type AccessAnswers = Record<string, string | boolean>;

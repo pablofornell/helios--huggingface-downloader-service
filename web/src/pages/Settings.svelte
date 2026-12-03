@@ -2,7 +2,6 @@
   import Check from '@lucide/svelte/icons/check';
   import CircleCheck from '@lucide/svelte/icons/circle-check';
   import HardDrive from '@lucide/svelte/icons/hard-drive';
-  import KeyRound from '@lucide/svelte/icons/key-round';
   import LogOut from '@lucide/svelte/icons/log-out';
   import Minus from '@lucide/svelte/icons/minus';
   import Monitor from '@lucide/svelte/icons/monitor';
@@ -13,13 +12,16 @@
   import { showError, signOut } from '../lib/actions';
   import { ApiError, api } from '../lib/api/client';
   import type { StorageTest } from '../lib/api/types';
+  import AccessProfileForm from '../lib/components/AccessProfileForm.svelte';
   import ErrorState from '../lib/components/ErrorState.svelte';
   import Logo from '../lib/components/Logo.svelte';
   import Notice from '../lib/components/Notice.svelte';
   import Spinner from '../lib/components/Spinner.svelte';
+  import TokenSettings from '../lib/components/TokenSettings.svelte';
   import { bytes } from '../lib/format';
   import { confirm } from '../lib/state/confirm.svelte';
   import { live } from '../lib/state/live.svelte';
+  import { router } from '../lib/state/router.svelte';
   import { session } from '../lib/state/session.svelte';
   import { theme, type ThemeChoice } from '../lib/state/theme.svelte';
   import { toasts } from '../lib/state/toasts.svelte';
@@ -42,6 +44,21 @@
   // The settings can be old after a reconnect or a change in another tab.
   $effect(() => {
     untrack(() => void session.loadSettings());
+  });
+
+  // A link to one section. Once, so that later changes do not move the page.
+  let shownSection = '';
+  $effect(() => {
+    const section = router.route.params.get('section') ?? '';
+    if (!settings || section === shownSection) return;
+    shownSection = section;
+    if (section !== 'token' && section !== 'access') return;
+    // After the router scrolled the new page to its top.
+    setTimeout(() => {
+      const heading = document.getElementById(`set-${section}`);
+      heading?.focus({ preventScroll: true });
+      heading?.closest('section')?.scrollIntoView();
+    });
   });
 
   const trimmed = $derived(path.trim().replace(/(.)\/+$/, '$1'));
@@ -239,14 +256,9 @@
       </fieldset>
     </section>
 
-    <section class="card mt-5 flex items-start gap-4 p-5 sm:p-6" aria-labelledby="set-token">
-      <span class={['flex size-10 shrink-0 items-center justify-center rounded-full', settings.hf_token_set ? 'bg-ok-soft text-ok' : 'bg-raised text-ink-3']} aria-hidden="true"><KeyRound size={19} /></span>
-      <div>
-        <h2 id="set-token" class="text-lg font-semibold">{T.token}</h2>
-        <p class="mt-0.5 font-semibold {settings.hf_token_set ? 'text-ok' : ''}">{settings.hf_token_set ? T.tokenSet : T.tokenMissing}</p>
-        <p class="text-ink-2">{settings.hf_token_set ? T.tokenSetText : T.tokenMissingText}</p>
-      </div>
-    </section>
+    <TokenSettings {settings} />
+
+    <AccessProfileForm />
 
     <section class="card mt-5 p-5 sm:p-6" aria-labelledby="set-look">
       <h2 id="set-look" class="text-lg font-semibold">{T.appearance}</h2>

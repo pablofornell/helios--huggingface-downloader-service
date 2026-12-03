@@ -11,13 +11,16 @@
 //! lose the last changes, always from the end, never in the middle. What was lost
 //! must not matter for the files: see [`Db::set_job_state`].
 
+use std::fs::{self, OpenOptions, Permissions};
+use std::io;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::config::DbConfig;
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -25,6 +28,7 @@ pub const DEFAULT_PARALLEL_FILES: u32 = 3;
 
 const KEY_DOWNLOAD_PATH: &str = "download_path";
 const KEY_PARALLEL_FILES: &str = "parallel_files";
+const KEY_ACCESS_PROFILE: &str = "access_profile";
 
 /// Each entry upgrades the schema by one `user_version`. Never edit an entry
 /// that has shipped; append a new one.
@@ -81,13 +85,23 @@ const MIGRATIONS: &[&str] = &[
         root   TEXT NOT NULL
     ) WITHOUT ROWID;
     ",
+    // A model and a dataset can have the same id.
+    "
+    ALTER TABLE jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'model'
+        CHECK (kind IN ('model','dataset'));
+    DROP INDEX jobs_one_unfinished;
+    CREATE UNIQUE INDEX jobs_one_unfinished ON jobs (kind, model_id, root)
+        WHERE state IN ('queued','running','paused','failed');
+    ",
 ];
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
     #[error("database error: {0}")]
     Sqlite(#[from] rusqlite::Error),
-    #[error("an unfinished job for this model and root already exists")]
+    #[error("cannot make the database private: {0}")]
+    Private(#[from] io::Error),
+    #[error("an unfinished job for this repository and root already exists")]
     DuplicateJob,
     #[error("database schema version {found} is newer than this build supports ({supported})")]
     TooNew { found: u32, supported: u32 },
@@ -95,11 +109,14 @@ pub enum DbError {
 
 /// Declares a string-backed enum stored as TEXT and serialized in snake_case.
 macro_rules! text_enum {
-    ($(#[$meta:meta])* $name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+    ($(#[$meta:meta])* $name:ident {
+        $($(#[$default:meta])* $variant:ident => $text:literal),+ $(,)?
+    }) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
         pub enum $name {
             $(
+                $(#[$default])*
                 #[serde(rename = $text)]
                 $variant,
             )+
@@ -132,6 +149,16 @@ macro_rules! text_enum {
     };
 }
 
+text_enum!(
+    /// What a repository on the Hub is. An id is unique only together with it.
+    #[derive(Default, Deserialize, Hash)]
+    RepoKind {
+        #[default]
+        Model => "model",
+        Dataset => "dataset",
+    }
+);
+
 text_enum!(JobState {
     Queued => "queued",
     Running => "running",
@@ -142,7 +169,7 @@ text_enum!(JobState {
 });
 
 impl JobState {
-    /// States that block a second job for the same model and root.
+    /// States that block a second job for the same repository and root.
     pub fn is_unfinished(self) -> bool {
         matches!(
             self,
@@ -178,6 +205,7 @@ pub struct JobError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JobRow {
     pub id: String,
+    pub kind: RepoKind,
     pub model_id: String,
     pub revision: String,
     pub commit: String,
@@ -228,6 +256,7 @@ pub struct NewFile {
 #[derive(Debug, Clone)]
 pub struct NewJob {
     pub id: String,
+    pub kind: RepoKind,
     pub model_id: String,
     pub revision: String,
     pub commit: String,
@@ -282,7 +311,8 @@ const JOB_SELECT: &str = "
            COALESCE((SELECT SUM(size) FROM job_files f WHERE f.job_id = j.id), 0),
            COALESCE((SELECT SUM(done_bytes) FROM job_files f WHERE f.job_id = j.id), 0),
            (SELECT COUNT(*) FROM job_files f WHERE f.job_id = j.id),
-           (SELECT COUNT(*) FROM job_files f WHERE f.job_id = j.id AND f.state IN ('done','skipped'))
+           (SELECT COUNT(*) FROM job_files f WHERE f.job_id = j.id AND f.state IN ('done','skipped')),
+           j.kind
     FROM jobs j";
 
 fn job_from_row(row: &Row<'_>) -> rusqlite::Result<JobRow> {
@@ -313,6 +343,7 @@ fn job_from_row(row: &Row<'_>) -> rusqlite::Result<JobRow> {
         done_bytes: row.get(14)?,
         file_count: row.get(15)?,
         files_done: row.get(16)?,
+        kind: row.get(17)?,
     })
 }
 
@@ -356,6 +387,7 @@ impl Db {
 
     /// Like [`Db::open`], with a hook for tests.
     pub fn open_with(path: &Path, hook: Option<DbHook>) -> Result<Self, DbError> {
+        make_private(path)?;
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", true)?;
@@ -445,17 +477,26 @@ impl Db {
         self.put_setting(KEY_PARALLEL_FILES, &n.to_string())
     }
 
+    /// The saved answers for access forms, as JSON text.
+    pub fn access_profile(&self) -> Result<Option<String>, DbError> {
+        self.get_setting(KEY_ACCESS_PROFILE)
+    }
+
+    pub fn set_access_profile(&self, json: &str) -> Result<(), DbError> {
+        self.put_setting(KEY_ACCESS_PROFILE, json)
+    }
+
     // ---- jobs ----
 
     /// Inserts a queued job and all its files in one transaction.
     /// Fails with [`DbError::DuplicateJob`] when an unfinished job exists for
-    /// the same model and root.
+    /// the same kind, id and root.
     pub fn insert_job(&self, job: &NewJob) -> Result<(), DbError> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         tx.execute(
-            "INSERT INTO jobs (id, model_id, revision, commit_hash, root, destination, state, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7)",
+            "INSERT INTO jobs (id, model_id, revision, commit_hash, root, destination, state, created_at, kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8)",
             params![
                 job.id,
                 job.model_id,
@@ -463,7 +504,8 @@ impl Db {
                 job.commit,
                 job.root,
                 job.destination,
-                now_rfc3339()
+                now_rfc3339(),
+                job.kind
             ],
         )
         .map_err(|e| {
@@ -538,16 +580,21 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The unfinished job (queued, running, paused or failed) for a model and root.
-    pub fn find_unfinished(&self, model_id: &str, root: &str) -> Result<Option<JobRow>, DbError> {
+    /// The unfinished job (queued, running, paused or failed) for a repository and root.
+    pub fn find_unfinished(
+        &self,
+        kind: RepoKind,
+        model_id: &str,
+        root: &str,
+    ) -> Result<Option<JobRow>, DbError> {
         Ok(self
             .lock()
             .query_row(
                 &format!(
-                    "{JOB_SELECT} WHERE j.model_id = ?1 AND j.root = ?2
+                    "{JOB_SELECT} WHERE j.model_id = ?1 AND j.root = ?2 AND j.kind = ?3
                      AND j.state IN ('queued','running','paused','failed')"
                 ),
-                params![model_id, root],
+                params![model_id, root, kind],
                 job_from_row,
             )
             .optional()?)
@@ -653,13 +700,16 @@ impl Db {
         Ok(n > 0)
     }
 
-    /// Stores the progress of several files in one transaction.
+    /// Stores the progress of several files in one transaction. Writes only what
+    /// changed: a job can have thousands of files.
     pub fn save_progress(&self, job_id: &str, files: &[(String, i64)]) -> Result<(), DbError> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         {
-            let mut stmt =
-                tx.prepare("UPDATE job_files SET done_bytes = ?3 WHERE job_id = ?1 AND path = ?2")?;
+            let mut stmt = tx.prepare(
+                "UPDATE job_files SET done_bytes = ?3
+                 WHERE job_id = ?1 AND path = ?2 AND done_bytes <> ?3",
+            )?;
             for (path, done) in files {
                 stmt.execute(params![job_id, path, done])?;
             }
@@ -774,6 +824,34 @@ fn files_of(conn: &Connection, job_id: &str) -> rusqlite::Result<Vec<FileRow>> {
     rows.collect()
 }
 
+/// The database holds personal data: only its user may read it. SQLite gives the
+/// mode of the main file to every WAL and SHM file that it makes.
+///
+/// An existing file is never opened here: closing it would drop the locks that other
+/// connections of this process have on it.
+fn make_private(path: &Path) -> io::Result<()> {
+    let new = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path);
+    match new {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    // The files are next to the real one, also when `path` is a link.
+    let main = fs::canonicalize(path)?;
+    for end in ["", "-wal", "-shm"] {
+        let mut name = main.clone().into_os_string();
+        name.push(end);
+        match fs::set_permissions(&name, Permissions::from_mode(0o600)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn user_version(conn: &Connection) -> rusqlite::Result<u32> {
     conn.query_row("PRAGMA user_version", [], |r| r.get(0))
 }
@@ -876,6 +954,54 @@ mod tests {
         assert!(db.get_job("a").unwrap().is_some());
     }
 
+    /// The mode of the main file, of the WAL and of the SHM.
+    fn modes(dir: &Path) -> [u32; 3] {
+        ["", "-wal", "-shm"].map(|end| {
+            let file = fs::metadata(dir.join(format!("hgds.db{end}"))).unwrap();
+            file.permissions().mode() & 0o777
+        })
+    }
+
+    #[test]
+    fn only_the_user_of_the_service_can_read_the_database() {
+        let (dir, db) = open_temp();
+        assert_eq!(modes(dir.path()), [0o600; 3]);
+        // Files that SQLite makes again later.
+        drop(db);
+        for end in ["-wal", "-shm"] {
+            fs::remove_file(dir.path().join(format!("hgds.db{end}"))).unwrap();
+        }
+        let path = dir.path().join("hgds.db");
+        let db = Db::open(&path).unwrap();
+        db.set_access_profile("{}").unwrap();
+        assert_eq!(modes(dir.path()), [0o600; 3]);
+        // A connection that does not know this rule makes them private, too.
+        drop(db);
+        for end in ["-wal", "-shm"] {
+            fs::remove_file(dir.path().join(format!("hgds.db{end}"))).unwrap();
+        }
+        let plain = Connection::open(&path).unwrap();
+        plain.execute_batch("PRAGMA user_version = 3").unwrap();
+        assert_eq!(modes(dir.path()), [0o600; 3]);
+    }
+
+    #[test]
+    fn a_database_that_others_could_read_becomes_private() {
+        let (dir, db) = open_temp();
+        db.set_access_profile("{\"email\":\"x\"}").unwrap();
+        drop(db);
+        for end in ["", "-wal", "-shm"] {
+            let path = dir.path().join(format!("hgds.db{end}"));
+            fs::set_permissions(path, Permissions::from_mode(0o644)).unwrap();
+        }
+        // Also when the path of the configuration is a link.
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(dir.path().join("hgds.db"), &link).unwrap();
+        let db = Db::open(&link).unwrap();
+        assert_eq!(modes(dir.path()), [0o600; 3]);
+        assert!(db.access_profile().unwrap().is_some());
+    }
+
     fn file(path: &str, size: i64) -> NewFile {
         NewFile {
             path: path.to_owned(),
@@ -888,6 +1014,7 @@ mod tests {
     fn job(id: &str, model: &str, root: &str) -> NewJob {
         NewJob {
             id: id.to_owned(),
+            kind: RepoKind::Model,
             model_id: model.to_owned(),
             revision: "main".to_owned(),
             commit: "b".repeat(40),
@@ -933,6 +1060,110 @@ mod tests {
         let db = Db::open(&path).unwrap();
         assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as u32);
         assert!(db.get_job("j1").unwrap().is_some());
+    }
+
+    #[test]
+    fn jobs_of_the_old_schema_become_model_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hgds.db");
+        let states = ["queued", "running", "paused", "done", "failed", "cancelled"];
+        {
+            let conn = Connection::open(&path).unwrap();
+            for sql in &MIGRATIONS[..2] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            for state in states {
+                conn.execute(
+                    "INSERT INTO jobs (id, model_id, revision, commit_hash, root, destination,
+                         state, error_code, error_message, created_at)
+                     VALUES (?1, 'org/' || ?1, 'main', 'c', '/mnt', '/mnt/org/' || ?1, ?1,
+                         'network', 'boom', '2026-01-01T00:00:00Z')",
+                    [state],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO job_files (job_id, path, size, blob_id, done_bytes)
+                     VALUES (?1, 'a/b.bin', 10, 'x', 7)",
+                    [state],
+                )
+                .unwrap();
+            }
+            conn.execute("INSERT INTO cleanups VALUES ('gone', '/mnt')", [])
+                .unwrap();
+            conn.execute("INSERT INTO settings VALUES ('download_path', '/mnt')", [])
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let db = Db::open(&path).unwrap();
+            assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as u32);
+            assert_eq!(db.list_jobs().unwrap().len(), states.len());
+            for state in states {
+                let d = db.get_job_detail(state).unwrap().unwrap();
+                assert_eq!(d.job.kind, RepoKind::Model);
+                assert_eq!(d.job.state.as_str(), state);
+                assert_eq!(d.job.model_id, format!("org/{state}"));
+                assert_eq!(d.job.destination, format!("/mnt/org/{state}"));
+                assert_eq!(d.job.error.unwrap().message, "boom");
+                assert_eq!((d.job.total_bytes, d.job.done_bytes), (10, 7));
+                assert_eq!(d.files[0].path, "a/b.bin");
+            }
+            assert_eq!(db.pending_cleanups().unwrap().len(), 1);
+            assert_eq!(db.download_path().unwrap().as_deref(), Some("/mnt"));
+        }
+        // The rule about unfinished jobs covers the old jobs too.
+        let db = Db::open(&path).unwrap();
+        let of = |id: &str, kind| NewJob {
+            kind,
+            ..job(id, "org/failed", "/mnt")
+        };
+        assert!(matches!(
+            db.insert_job(&of("m", RepoKind::Model)),
+            Err(DbError::DuplicateJob)
+        ));
+        db.insert_job(&of("d", RepoKind::Dataset)).unwrap();
+        // Nothing but the two kinds.
+        let other = db.lock().execute("UPDATE jobs SET kind = 'space'", []);
+        assert!(other.is_err());
+    }
+
+    #[test]
+    fn a_model_and_a_dataset_can_have_the_same_id() {
+        let (_dir, db) = open_temp();
+        let dataset = |id: &str| NewJob {
+            kind: RepoKind::Dataset,
+            ..job(id, "o/m", "/mnt")
+        };
+        db.insert_job(&job("m", "o/m", "/mnt")).unwrap();
+        db.insert_job(&dataset("d")).unwrap();
+        assert!(matches!(
+            db.insert_job(&dataset("d2")),
+            Err(DbError::DuplicateJob)
+        ));
+        for (kind, id) in [(RepoKind::Model, "m"), (RepoKind::Dataset, "d")] {
+            let found = db.find_unfinished(kind, "o/m", "/mnt").unwrap().unwrap();
+            assert_eq!((found.id.as_str(), found.kind), (id, kind));
+        }
+        let change = StateChange::to(JobState::Cancelled);
+        assert!(db.set_job_state("d", &[JobState::Queued], &change).unwrap());
+        db.insert_job(&dataset("d2")).unwrap();
+    }
+
+    #[test]
+    fn progress_that_did_not_change_is_not_written() {
+        let (_dir, db) = open_temp();
+        db.insert_job(&job("j1", "o/m", "/mnt")).unwrap();
+        let save = |a, b| {
+            let files = [("a.bin".to_owned(), a), ("sub/b.bin".to_owned(), b)];
+            let before = db.lock().total_changes();
+            db.save_progress("j1", &files).unwrap();
+            db.lock().total_changes() - before
+        };
+        assert_eq!(save(0, 0), 0);
+        assert_eq!(save(0, 4), 1);
+        assert_eq!(save(0, 4), 0);
+        assert_eq!(save(2, 1), 2);
+        assert_eq!(db.get_job("j1").unwrap().unwrap().done_bytes, 3);
     }
 
     #[test]
@@ -983,7 +1214,10 @@ mod tests {
         db.insert_job(&job("j3", "o/m", "/mnt/b")).unwrap();
         db.insert_job(&job("j4", "o/other", "/mnt/a")).unwrap();
         assert_eq!(
-            db.find_unfinished("o/m", "/mnt/a").unwrap().unwrap().id,
+            db.find_unfinished(RepoKind::Model, "o/m", "/mnt/a")
+                .unwrap()
+                .unwrap()
+                .id,
             "j1"
         );
 

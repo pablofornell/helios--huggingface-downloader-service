@@ -2,7 +2,8 @@ import { untrack } from 'svelte';
 import { api, ApiError } from '../api/client';
 import { connectEvents } from '../api/events';
 import type { Job, JobAction, JobDetail, JobFile, Storage } from '../api/types';
-import { explain, S } from '../strings';
+import { repoKey } from '../modelref';
+import { explain, repoLabel, S } from '../strings';
 import { href } from './router.svelte';
 import { toasts } from './toasts.svelte';
 
@@ -168,13 +169,15 @@ class Live {
       : Math.max(0, this.storage.free_bytes - this.storage.reserve_bytes - this.reserved),
   );
 
-  byModel = $derived.by(() => {
+  /** By `repoKey`. */
+  byRepo = $derived.by(() => {
     const map = new Map<string, { active: Job | null; done: Job | null }>();
     for (const job of this.jobs) {
-      const entry = map.get(job.model_id) ?? { active: null, done: null };
+      const key = repoKey(job.kind, job.model_id);
+      const entry = map.get(key) ?? { active: null, done: null };
       if (job.state === 'done') entry.done ??= job;
       else if (job.state !== 'cancelled') entry.active ??= job;
-      map.set(job.model_id, entry);
+      map.set(key, entry);
     }
     return map;
   });
@@ -236,17 +239,18 @@ class Live {
   #replace(jobs: Job[], storage: Storage): void {
     const known = new Map(this.jobs.map((job) => [job.id, job]));
     const wasLoaded = this.loaded;
-    this.jobs = [...jobs].sort(newestFirst);
+    this.jobs = jobs.map(withKind).sort(newestFirst);
     this.storage = storage;
     this.loaded = true;
     this.epoch = untrack(() => this.epoch) + 1;
     const ids = new Set(jobs.map((job) => job.id));
     this.files = Object.fromEntries(Object.entries(this.files).filter(([id]) => ids.has(id)));
-    if (wasLoaded) for (const job of jobs) this.#announce(known.get(job.id), job);
+    if (wasLoaded) for (const job of this.jobs) this.#announce(known.get(job.id), job);
   }
 
   #put(job: Job | JobDetail): void {
-    const { files, ...rest } = job as JobDetail;
+    const { files, ...wire } = job as JobDetail;
+    const rest = withKind(wire);
     if (files) this.files = { ...this.files, [job.id]: files };
     const index = this.jobs.findIndex((other) => other.id === job.id);
     const before = this.jobs[index];
@@ -268,25 +272,30 @@ class Live {
         {
           kind: 'ok',
           title: S.downloads.toastDone,
-          text: job.model_id,
+          text: repoLabel(job.kind, job.model_id),
           action: { label: S.model.viewLibrary, href: href.library() },
         },
         false,
       );
-      toasts.announce(S.downloads.announceDone(job.model_id));
+      toasts.announce(S.downloads.announceDone(repoLabel(job.kind, job.model_id)));
     } else if (job.state === 'failed') {
       toasts.show(
         {
           kind: 'error',
           title: S.downloads.toastFailed,
-          text: job.model_id,
+          text: repoLabel(job.kind, job.model_id),
           action: { label: S.model.viewJob, href: href.downloads(job.id) },
         },
         false,
       );
-      toasts.announce(S.downloads.announceFailed(job.model_id));
+      toasts.announce(S.downloads.announceFailed(repoLabel(job.kind, job.model_id)));
     }
   }
+}
+
+/** A job from before datasets has no kind. */
+function withKind(job: Job): Job {
+  return job.kind ? job : { ...job, kind: 'model' };
 }
 
 function newestFirst(a: Job, b: Job): number {

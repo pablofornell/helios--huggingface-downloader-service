@@ -1,6 +1,6 @@
 # HGDS, Huggingface Downloader Service
 
-HGDS downloads Hugging Face models to a folder on your network. You use it from a web browser or from the desktop app. It is part of the Helios module.
+HGDS downloads Hugging Face models and datasets to a folder on your network. You use it from a web browser or from the desktop app. It is part of the Helios module.
 
 HGDS runs one download job at a time, oldest first. It checks every file it downloads. It can pause, resume, retry and cancel jobs.
 
@@ -108,9 +108,9 @@ Settings are read from `/etc/hgds/hgds.env` when the service starts. Restart the
 |---|---|---|
 | `HGDS_PASSWORD` | none, required | Password for the web interface and the desktop app. An empty value stops the server. |
 | `HGDS_BIND` | `127.0.0.1:8750` | Address and port to listen on. The default is this machine only. Use `0.0.0.0:8750` to listen on the network (see [Reach HGDS from other computers](#reach-hgds-from-other-computers)). |
-| `HGDS_DATA_DIR` | `./data` | Folder for the database `hgds.db`. The service sets `/var/lib/hgds`. |
+| `HGDS_DATA_DIR` | `./data` | Folder for the database `hgds.db` and the saved token `hf_token`. The service sets `/var/lib/hgds`. The files are readable by their owner only (mode 0600). The service also closes the folder (mode 0700). |
 | `HGDS_ALLOWED_ROOTS` | `/mnt` | Colon-separated folders where the download folder may be. Absolute paths, no `..`. When the installer creates the file, it sets this to the download folder. |
-| `HF_TOKEN` | not set | Hugging Face token for gated or private models. |
+| `HF_TOKEN` | not set | Hugging Face token for gated or private models and datasets. A token saved in the web interface wins over it. |
 | `HGDS_HF_BASE` | `https://huggingface.co` | Hub address. Change it only for a mirror. |
 | `RUST_LOG` | `info` | Log level. |
 
@@ -162,17 +162,18 @@ nas.lan:/export/models  /mnt/models-share  nfs  rw,hard,nofail,_netdev,x-systemd
 
 ## How downloads behave
 
+- **Folders.** A model goes to `<download folder>/<owner>/<name>`. A dataset goes to `<download folder>/datasets/<owner>/<name>`.
 - **Queue.** One job runs at a time, oldest first. A job downloads up to `parallel_files` files at once (1 to 8, default 3).
 - **Resume.** An unfinished file keeps a partial file in the `.hgds` folder. Pause, a restart or an error keeps it. HGDS continues from the bytes it already has. After a restart, running jobs go back to the queue.
 - **Checks.** Large (Git LFS) files are checked with SHA-256. Other files are checked with their Git blob hash. A file that already exists with the right checksum is not downloaded again.
 - **Bad data.** If the check fails, HGDS deletes the partial file and downloads it again once. If the second try also fails, the file fails with `hash_mismatch`.
 - **Pause and resume.** Pausing keeps all partial files. Resuming continues the job.
-- **Cancel.** Cancelling deletes the partial files of that job, in the background. Files that were already complete stay in the model folder.
-- **Delete.** Deleting a finished, failed or cancelled job removes it from the list. Model files stay. The temporary folder of a failed job is removed.
-- **Power cut.** The last changes to the download list can be lost, usually from the last 30 seconds or so. A download that you just cancelled can start again. Model files are not affected.
+- **Cancel.** Cancelling deletes the partial files of that job, in the background. Files that were already complete stay in their folder.
+- **Delete.** Deleting a finished, failed or cancelled job removes it from the list. Downloaded files stay. The temporary folder of a failed job is removed.
+- **Power cut.** The last changes to the download list can be lost, usually from the last 30 seconds or so. A download that you just cancelled can start again. Downloaded files are not affected.
 - **Storage problems.** If the folder or its marker is gone, the job waits and continues when the storage returns.
 - **Space.** If the disk is full, the file fails with `insufficient_space`.
-- **Hub limits.** If the Hub rate-limits HGDS, the job waits and tries again.
+- **Hub limits.** If the Hub rate-limits HGDS, the job waits and tries again. Without a token the Hub allows about 3000 files in 5 minutes, so a dataset with more files can wait for some minutes in between.
 
 ## Update
 
@@ -231,10 +232,12 @@ This example is not tested here. Check it with `caddy validate` before you use i
 
 - Use a long `HGDS_PASSWORD` of letters and digits. The installer generates a 32-character one.
 - `/etc/hgds/hgds.env` is readable by root only (mode 0600). systemd reads it for the service. It holds the password and `HF_TOKEN`.
-- HGDS never returns the token. The API only says whether one is set.
+- A token saved in the web interface is in the file `hf_token` in the data folder (mode 0600), not in the database. HGDS checks it with Hugging Face before it saves it.
+- HGDS never returns a token. The API only says whether one is set, where it comes from, and the account name.
+- The answers for access forms (name, email, and so on) are in the database, not encrypted. They leave the server only when you send a form.
 - Five wrong passwords per minute from one address give `429`.
 - The session cookie is HttpOnly and SameSite=Strict. Every non-GET request needs a JSON content type, and a foreign Origin is refused.
-- Logs do not contain signed download URLs.
+- Logs do not contain signed download URLs, tokens or the answers of access forms.
 - The service runs as `hgds` (or the account from `--user`), with systemd hardening: no new privileges, no extra capabilities, a read-only system, hidden home folders, a private `/tmp`, and only the network address families it needs.
 - Do not put HGDS on the internet without HTTPS and a firewall.
 

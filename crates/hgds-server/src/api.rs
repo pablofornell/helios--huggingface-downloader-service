@@ -13,7 +13,7 @@ use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router, middleware};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -24,12 +24,13 @@ use tracing::Level;
 
 use crate::auth::{self, Auth};
 use crate::config::Config;
-use crate::db::{Db, DbError};
-use crate::hub::{HubClient, HubError, SearchPage, SearchParams, Sort};
+use crate::db::{Db, DbError, RepoKind};
+use crate::hub::{Credential, HubClient, HubError, SearchPage, SearchParams, Sort, TokenSource};
 use crate::queue::{self, Queue};
 use crate::storage::{Limits, Storage};
+use crate::token::{self, TokenFile};
 use crate::web::{self, Assets};
-use crate::{events, routes};
+use crate::{access, events, routes};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -41,6 +42,7 @@ pub enum ErrorCode {
     InvalidRequest,
     InvalidPath,
     PathNotAllowed,
+    InvalidToken,
     Unauthorized,
     InvalidPassword,
     ForbiddenOrigin,
@@ -50,6 +52,7 @@ pub enum ErrorCode {
     DuplicateJob,
     InvalidState,
     NotInitialized,
+    FormChanged,
     UnsupportedMediaType,
     RateLimited,
     HfUnavailable,
@@ -65,6 +68,7 @@ impl ErrorCode {
             Self::InvalidRequest => "invalid_request",
             Self::InvalidPath => "invalid_path",
             Self::PathNotAllowed => "path_not_allowed",
+            Self::InvalidToken => "invalid_token",
             Self::Unauthorized => "unauthorized",
             Self::InvalidPassword => "invalid_password",
             Self::ForbiddenOrigin => "forbidden_origin",
@@ -74,6 +78,7 @@ impl ErrorCode {
             Self::DuplicateJob => "duplicate_job",
             Self::InvalidState => "invalid_state",
             Self::NotInitialized => "not_initialized",
+            Self::FormChanged => "form_changed",
             Self::UnsupportedMediaType => "unsupported_media_type",
             Self::RateLimited => "rate_limited",
             Self::HfUnavailable => "hf_unavailable",
@@ -86,13 +91,16 @@ impl ErrorCode {
 
     pub fn status(self) -> StatusCode {
         match self {
-            Self::InvalidRequest | Self::InvalidPath | Self::PathNotAllowed => {
-                StatusCode::BAD_REQUEST
-            }
+            Self::InvalidRequest
+            | Self::InvalidPath
+            | Self::PathNotAllowed
+            | Self::InvalidToken => StatusCode::BAD_REQUEST,
             Self::Unauthorized | Self::InvalidPassword => StatusCode::UNAUTHORIZED,
             Self::ForbiddenOrigin | Self::HfForbidden => StatusCode::FORBIDDEN,
             Self::NotFound | Self::HfNotFound => StatusCode::NOT_FOUND,
-            Self::DuplicateJob | Self::InvalidState | Self::NotInitialized => StatusCode::CONFLICT,
+            Self::DuplicateJob | Self::InvalidState | Self::NotInitialized | Self::FormChanged => {
+                StatusCode::CONFLICT
+            }
             Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::HfUnavailable => StatusCode::BAD_GATEWAY,
@@ -171,7 +179,7 @@ impl From<HubError> for ApiError {
         let message = e.to_string();
         match e {
             HubError::Invalid(_) => Self::new(ErrorCode::InvalidRequest, message),
-            HubError::Forbidden => Self::new(ErrorCode::HfForbidden, message),
+            HubError::Forbidden | HubError::Refused => Self::new(ErrorCode::HfForbidden, message),
             HubError::NotFound => Self::new(ErrorCode::HfNotFound, message),
             HubError::RateLimited { retry_after_secs } => {
                 Self::new(ErrorCode::HfRateLimited, message).with_retry_after(retry_after_secs)
@@ -187,7 +195,7 @@ impl From<DbError> for ApiError {
         match e {
             DbError::DuplicateJob => Self::new(
                 ErrorCode::DuplicateJob,
-                "An unfinished job for this model already exists.",
+                "An unfinished job for this repository already exists.",
             ),
             other => Self::internal(other),
         }
@@ -214,7 +222,8 @@ where
     }
 }
 
-/// `axum::Json` as a request extractor whose rejection is an [`ApiError`].
+/// `axum::Json` as a request extractor whose rejection is an [`ApiError`]. The messages
+/// are fixed: those of `serde` quote the body, which can hold a token or personal data.
 pub struct ApiJson<T>(pub T);
 
 impl<S, T> FromRequest<S> for ApiJson<T>
@@ -229,12 +238,13 @@ where
             .await
             .map(|Json(v)| Self(v))
             .map_err(|e: JsonRejection| {
-                let code = if e.status() == StatusCode::UNSUPPORTED_MEDIA_TYPE {
-                    ErrorCode::UnsupportedMediaType
+                if e.status() == StatusCode::UNSUPPORTED_MEDIA_TYPE {
+                    let message = "The body must have the type application/json.";
+                    ApiError::new(ErrorCode::UnsupportedMediaType, message)
                 } else {
-                    ErrorCode::InvalidRequest
-                };
-                ApiError::new(code, e.body_text())
+                    let message = "The body of the request is not valid.";
+                    ApiError::new(ErrorCode::InvalidRequest, message)
+                }
             })
     }
 }
@@ -269,6 +279,8 @@ pub struct AppState {
     pub ping_interval: Duration,
     /// The web UI files.
     pub assets: Arc<dyn Assets>,
+    /// The token saved in the interface.
+    pub token_file: TokenFile,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -295,6 +307,12 @@ impl AppState {
         engine: &Handle,
     ) -> Result<Self, StartError> {
         let hub = HubClient::new(config.hf_base.clone(), config.hf_token.as_ref())?;
+        let token_file = TokenFile::new(&config.data_dir);
+        if let Some((token, user)) = token_file.load()
+            && let Ok(saved) = Credential::new(&token, TokenSource::Ui, user)
+        {
+            hub.set_credential(Some(saved));
+        }
         let auth = Arc::new(Auth::new(&config.password));
         let queue = Queue::start(db.clone(), hub.clone(), storage, engine)?;
         Ok(Self {
@@ -306,6 +324,7 @@ impl AppState {
             shutdown: CancellationToken::new(),
             ping_interval: events::PING_INTERVAL,
             assets: Arc::new(web::Embedded),
+            token_file,
         })
     }
 }
@@ -330,6 +349,12 @@ pub fn router(state: AppState) -> Router {
             "/settings",
             get(routes::get_settings).put(routes::put_settings),
         )
+        .route("/token", put(token::put_token).delete(token::delete_token))
+        .route(
+            "/access-profile",
+            get(access::get_profile).put(access::put_profile),
+        )
+        .route("/access", get(access::get_access).post(access::post_access))
         .route("/storage", get(routes::get_storage))
         .route("/storage/test", post(routes::test_storage))
         .route("/storage/initialize", post(routes::initialize_storage))
@@ -372,6 +397,7 @@ async fn health() -> Json<serde_json::Value> {
 
 #[derive(serde::Deserialize)]
 struct ModelsQuery {
+    kind: Option<RepoKind>,
     q: Option<String>,
     #[serde(default)]
     sort: Sort,
@@ -386,6 +412,7 @@ async fn models(
 ) -> Result<Json<SearchPage>, ApiError> {
     let non_empty = |v: Option<String>| v.filter(|s| !s.is_empty());
     let params = SearchParams {
+        kind: query.kind.unwrap_or_default(),
         q: query.q,
         sort: query.sort,
         task: non_empty(query.task),
@@ -397,6 +424,7 @@ async fn models(
 
 #[derive(serde::Deserialize)]
 struct ModelQuery {
+    kind: Option<RepoKind>,
     id: String,
     revision: Option<String>,
 }
@@ -409,6 +437,7 @@ async fn model(
         .revision
         .filter(|r| !r.is_empty())
         .unwrap_or_else(|| "main".to_owned());
-    let info = state.hub.model_info(&query.id, &revision).await?;
+    let kind = query.kind.unwrap_or_default();
+    let info = state.hub.model_info(kind, &query.id, &revision).await?;
     Ok(Json(&*info).into_response())
 }

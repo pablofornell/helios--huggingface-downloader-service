@@ -1,9 +1,10 @@
 import { tick } from 'svelte';
+import type { RepoKind } from '../api/types';
 
 // Hash routes work behind any static file server and need no server fallback.
 export type Route =
   | { name: 'discover'; params: URLSearchParams }
-  | { name: 'model'; id: string; params: URLSearchParams }
+  | { name: 'repo'; kind: RepoKind; id: string; params: URLSearchParams }
   | { name: 'downloads'; params: URLSearchParams }
   | { name: 'library'; params: URLSearchParams }
   | { name: 'settings'; params: URLSearchParams }
@@ -23,8 +24,9 @@ function parse(hash: string): Route {
   const params = new URLSearchParams(search);
   const parts = path.split('/').filter(Boolean).map(decode);
   if (parts.length === 0) return { name: 'discover', params };
-  if (parts[0] === 'model' && (parts.length === 2 || parts.length === 3)) {
-    return { name: 'model', id: parts.slice(1).join('/'), params };
+  const [kind] = parts;
+  if ((kind === 'model' || kind === 'dataset') && (parts.length === 2 || parts.length === 3)) {
+    return { name: 'repo', kind, id: parts.slice(1).join('/'), params };
   }
   const name = parts[0];
   if (parts.length === 1 && (name === 'downloads' || name === 'library' || name === 'settings')) {
@@ -41,16 +43,18 @@ function buildQuery(params?: Record<string, string | null | undefined>): string 
 }
 
 export const href = {
-  discover: (params?: { q?: string; sort?: string; task?: string; library?: string }) =>
-    `#/${buildQuery(params)}`,
-  model: (id: string, revision?: string | null) =>
-    `#/model/${id.split('/').map(encodeURIComponent).join('/')}${buildQuery({
+  discover: (params?: { kind?: RepoKind; q?: string; sort?: string; task?: string; library?: string }) =>
+    `#/${buildQuery({ ...params, kind: params?.kind === 'model' ? null : params?.kind })}`,
+  /** The page of a model or a dataset. */
+  repo: (kind: RepoKind, id: string, revision?: string | null) =>
+    `#/${kind}/${id.split('/').map(encodeURIComponent).join('/')}${buildQuery({
       revision: revision === 'main' ? null : revision,
     })}`,
   /** With a job id, the page shows that job and moves the focus to it. */
   downloads: (job?: string) => `#/downloads${buildQuery({ job })}`,
   library: () => '#/library',
-  settings: () => '#/settings',
+  /** With a section, the page goes to it and moves the focus there. */
+  settings: (section?: 'token' | 'access') => `#/settings${buildQuery({ section })}`,
 };
 
 class Router {
@@ -93,7 +97,11 @@ class Router {
     await tick();
     const samePage =
       previous.name === this.route.name &&
-      !(previous.name === 'model' && this.route.name === 'model' && previous.id !== this.route.id);
+      !(
+        previous.name === 'repo' &&
+        this.route.name === 'repo' &&
+        (previous.id !== this.route.id || previous.kind !== this.route.kind)
+      );
     if (samePage) return;
     window.scrollTo(0, restore);
     // Screen readers then start at the new page, not at the link in the old one.

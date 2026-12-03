@@ -8,6 +8,8 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{ApiError, ApiJson, ApiPath, AppState, ErrorCode, VERSION};
+use crate::db::RepoKind;
+use crate::hub::TokenSource;
 use crate::queue::{CreateJob, Job, MAX_PARALLEL_FILES, Queue, StorageStatus};
 use crate::storage::StorageTest;
 
@@ -27,6 +29,7 @@ pub async fn list_jobs(State(state): State<AppState>) -> Result<Json<JobList>, A
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateJobBody {
+    kind: Option<RepoKind>,
     model_id: String,
     revision: Option<String>,
     /// `null` or absent means the current commit of the revision.
@@ -40,6 +43,7 @@ pub async fn create_job(
     ApiJson(body): ApiJson<CreateJobBody>,
 ) -> Result<Response, ApiError> {
     let request = CreateJob {
+        kind: body.kind.unwrap_or_default(),
         model_id: body.model_id,
         revision: body
             .revision
@@ -107,15 +111,21 @@ pub struct Settings {
     download_path: Option<String>,
     parallel_files: u32,
     hf_token_set: bool,
+    hf_token_source: Option<TokenSource>,
+    hf_user: Option<String>,
     allowed_roots: Vec<String>,
     version: &'static str,
 }
 
 fn settings(state: &AppState) -> Result<Settings, ApiError> {
+    // One read: the source and the user belong to the same token.
+    let account = state.hub.account();
     Ok(Settings {
         download_path: state.db.download_path()?,
         parallel_files: state.db.parallel_files()?.clamp(1, MAX_PARALLEL_FILES),
-        hf_token_set: state.config.hf_token.is_some(),
+        hf_token_set: account.is_some(),
+        hf_token_source: account.as_ref().map(|a| a.source),
+        hf_user: account.and_then(|a| a.user),
         allowed_roots: state
             .config
             .allowed_roots
@@ -126,7 +136,7 @@ fn settings(state: &AppState) -> Result<Settings, ApiError> {
     })
 }
 
-async fn current_settings(state: AppState) -> Result<Settings, ApiError> {
+pub(crate) async fn current_settings(state: AppState) -> Result<Settings, ApiError> {
     let queue = state.queue.clone();
     queue.run(move |_| settings(&state)).await
 }

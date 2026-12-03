@@ -22,6 +22,8 @@ pub const PASSWORD: &str = "api-password";
 #[derive(Default)]
 pub struct Options {
     pub no_token: bool,
+    /// The file of the saved token at the start.
+    pub token_file: Option<String>,
     pub session_ttl: Option<Duration>,
     pub ping_interval: Option<Duration>,
     /// Runs the engine on another runtime than the server.
@@ -52,10 +54,13 @@ impl Api {
         let dir = tempfile::tempdir().unwrap();
         let hub = format!("http://{}", net.hub);
         let roots = dir.path().to_str().unwrap().to_owned();
+        if let Some(text) = &options.token_file {
+            std::fs::write(dir.path().join("hf_token"), text).unwrap();
+        }
         let config = Config::from_lookup(|k| match k {
             "HGDS_PASSWORD" => Some(PASSWORD.to_owned()),
             "HGDS_HF_BASE" => Some(hub.clone()),
-            "HGDS_ALLOWED_ROOTS" => Some(roots.clone()),
+            "HGDS_DATA_DIR" | "HGDS_ALLOWED_ROOTS" => Some(roots.clone()),
             "HF_TOKEN" if !options.no_token => Some("hf_api_token".to_owned()),
             _ => None,
         })

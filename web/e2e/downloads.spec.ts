@@ -10,6 +10,12 @@ test('shows speed, progress, files and time left', async ({ page }) => {
   await expect(hero.getByTestId('job-files').getByRole('listitem')).toHaveCount(6);
   await hero.getByRole('button', { name: 'Show all 27 files' }).click();
   await expect(hero.getByTestId('job-files').getByRole('listitem')).toHaveCount(27);
+  // The clicked button is gone, so the focus goes to the one that is left.
+  await expect(hero.getByRole('button', { name: 'Show fewer files' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(hero.getByTestId('job-files').getByRole('listitem')).toHaveCount(6);
+  await expect(hero.getByRole('button', { name: 'Show all 27 files' })).toBeFocused();
+  await expect(hero.getByRole('button', { name: 'Show all 27 files' })).toBeInViewport();
   await expect(page).toHaveTitle(/^\d+% · Downloads · HGDS$/);
 });
 
@@ -53,7 +59,7 @@ test('a failed job is explained and can be removed', async ({ page }) => {
   await expect(failed).toContainText('Hugging Face refused access');
   await expect(failed).toContainText('Access to model meridian-ai/Solstice-70B is restricted.');
   await failed.getByRole('button', { name: /^Remove/ }).click();
-  await expect(page.getByRole('alertdialog')).toContainText('Finished model files stay on the server.');
+  await expect(page.getByRole('alertdialog')).toContainText('Finished files stay on the server.');
   await page.getByRole('alertdialog').getByRole('button', { name: 'Remove' }).click();
   await expect(failed).toHaveCount(0);
 });
@@ -144,6 +150,8 @@ test('the keyboard focus stays with a job after Pause, Resume and Retry', async 
   await button('Pause').focus();
   await page.keyboard.press('Enter');
   await expect(button('Resume')).toBeFocused();
+  // The event can come before the answer. Until then the button does nothing.
+  await expect(button('Resume')).toHaveAttribute('aria-disabled', 'false');
   await page.keyboard.press('Enter');
   await expect(button('Pause')).toBeFocused();
   // The queue starts the job by itself: other buttons again, in another section.

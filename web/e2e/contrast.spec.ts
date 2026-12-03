@@ -32,6 +32,7 @@ const pairs: [string, string, number][] = [
   ['ink-2', 'info-soft', 4.5],
   ['info', 'info-soft', 4.5],
   ['ok', 'ok-soft', 4.5],
+  ['ink-2', 'ok-soft', 4.5],
 ];
 
 for (const theme of ['light', 'dark'] as const) {

@@ -2,8 +2,10 @@
   import Check from '@lucide/svelte/icons/check';
   import CircleAlert from '@lucide/svelte/icons/circle-alert';
   import CircleDashed from '@lucide/svelte/icons/circle-dashed';
+  import { tick, untrack } from 'svelte';
   import { ApiError } from '../api/client';
-  import type { FileState, Job } from '../api/types';
+  import type { FileState, Job, JobFile } from '../api/types';
+  import { byPath } from '../files';
   import { bytes, fraction, percent } from '../format';
   import { live } from '../state/live.svelte';
   import { S } from '../strings';
@@ -14,7 +16,6 @@
   let { job, compact = 6 }: { job: Job; compact?: number } = $props();
 
   let failed = $state(false);
-  let all = $state(false);
   let loadedEpoch = -1;
 
   async function load(id: string) {
@@ -34,12 +35,47 @@
     void load(job.id);
   });
 
+  const STEP = 100;
+  // The default until the user asks for more.
+  let more = $state(0);
+  const limit = $derived(compact + more);
+  let moreButton = $state<HTMLButtonElement>();
+  let fewerButton = $state<HTMLButtonElement>();
+
+  /** If the clicked button is gone, the focus goes to the one that is left. */
+  async function show(count: number) {
+    const grows = count > more;
+    more = count;
+    await tick();
+    // After `fewer` the list ends higher up, so scroll there. After `more` the new files stay in view.
+    if (document.activeElement === document.body) (moreButton ?? fewerButton)?.focus({ preventScroll: grows });
+  }
+
   const ORDER: Record<FileState, number> = { failed: 0, downloading: 1, verifying: 2, pending: 3, done: 4, skipped: 5 };
   const files = $derived(live.files[job.id]);
-  const sorted = $derived(
-    files ? [...files].sort((a, b) => ORDER[a.state] - ORDER[b.state] || a.path.localeCompare(b.path, 'en', { numeric: true })) : [],
-  );
-  const shown = $derived(all ? sorted : sorted.slice(0, compact));
+  // The list of a job never changes, so sorting it once is enough. Events come twice a second.
+  const total = $derived(files?.length ?? 0);
+  const order = $derived.by(() => {
+    void total;
+    const list = untrack(() => files) ?? [];
+    return list.map((_, i) => i).sort((a, b) => byPath.compare(list[a]!.path, list[b]!.path));
+  });
+  let before = new Map<string, JobFile>();
+  const shown = $derived.by(() => {
+    const groups: JobFile[][] = [[], [], [], [], [], []];
+    for (const i of order) {
+      const file = files?.[i];
+      const group = file && groups[ORDER[file.state]];
+      if (group && group.length < limit) group.push(file);
+    }
+    // A row whose file did not change keeps its object, so it is not drawn again.
+    const rows = groups.flat().slice(0, limit).map((file) => {
+      const old = before.get(file.path);
+      return old && old.state === file.state && old.done_bytes === file.done_bytes && old.error === file.error && old.size === file.size ? old : file;
+    });
+    before = new Map(rows.map((file) => [file.path, file]));
+    return rows;
+  });
 </script>
 
 {#if failed && !files}
@@ -90,9 +126,17 @@
       </li>
     {/each}
   </ul>
-  {#if sorted.length > compact}
-    <button type="button" class="btn btn-ghost btn-sm mt-1 -ml-2.5" aria-expanded={all} onclick={() => (all = !all)}>
-      {all ? S.downloads.showFewerFiles : S.downloads.showAllFiles(sorted.length)}
-    </button>
+  {#if total > compact}
+    <div class="mt-1 -ml-2.5 flex flex-wrap items-center gap-x-1">
+      {#if total > limit}
+        <button type="button" bind:this={moreButton} class="btn btn-ghost btn-sm" onclick={() => show(more + STEP)}>
+          {total - limit > STEP ? S.downloads.showMoreFiles(STEP) : S.downloads.showAllFiles(total)}
+        </button>
+      {/if}
+      {#if more}
+        <button type="button" bind:this={fewerButton} class="btn btn-ghost btn-sm" onclick={() => show(0)}>{S.downloads.showFewerFiles}</button>
+      {/if}
+      {#if total > compact + STEP}<span class="nums px-2.5 text-xs text-ink-3">{S.downloads.filesShown(shown.length, total)}</span>{/if}
+    </div>
   {/if}
 {/if}

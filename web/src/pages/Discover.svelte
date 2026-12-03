@@ -1,23 +1,29 @@
 <script lang="ts">
   import ArrowRight from '@lucide/svelte/icons/arrow-right';
+  import Box from '@lucide/svelte/icons/box';
+  import Database from '@lucide/svelte/icons/database';
   import ListFilter from '@lucide/svelte/icons/list-filter';
   import Search from '@lucide/svelte/icons/search';
   import X from '@lucide/svelte/icons/x';
   import { onDestroy, untrack } from 'svelte';
-  import type { SortKey } from '../lib/api/types';
+  import type { RepoKind, SortKey } from '../lib/api/types';
   import EmptyState from '../lib/components/EmptyState.svelte';
   import ErrorState from '../lib/components/ErrorState.svelte';
   import HeroArc from '../lib/components/HeroArc.svelte';
   import FirstRun from '../lib/components/FirstRun.svelte';
   import ModelCard from '../lib/components/ModelCard.svelte';
   import Spinner from '../lib/components/Spinner.svelte';
-  import { parseInput } from '../lib/modelref';
+  import { droppedLink, isRepo, parseInput, pastedRepo } from '../lib/modelref';
   import { discover, readQuery, type DiscoverQuery } from '../lib/state/discover.svelte';
   import { href, router } from '../lib/state/router.svelte';
   import { libraryName, S, taskName } from '../lib/strings';
-  import { FORMAT_DOTS, LIBRARIES, TASK_GROUPS, taskIcon, taskTone } from '../lib/tasks';
+  import { DATA_FORMATS, DATA_TASK_GROUPS, FORMAT_DOTS, LIBRARIES, TASK_GROUPS, taskIcon, taskTone } from '../lib/tasks';
 
   const SORTS: SortKey[] = ['trending', 'downloads', 'likes', 'modified'];
+  const KINDS: { kind: RepoKind; icon: typeof Box }[] = [
+    { kind: 'model', icon: Box },
+    { kind: 'dataset', icon: Database },
+  ];
 
   const query = $derived(readQuery(router.route.params));
   let text = $state(readQuery(router.route.params).q);
@@ -26,7 +32,12 @@
   let input = $state<HTMLInputElement>();
   let timer: ReturnType<typeof setTimeout>;
 
-  const parsed = $derived(parseInput(text));
+  const kind = $derived(query.kind);
+  const parsed = $derived(parseInput(text, kind));
+  const libraries = $derived(kind === 'dataset' ? DATA_FORMATS : LIBRARIES);
+  const groups = $derived(kind === 'dataset' ? DATA_TASK_GROUPS : TASK_GROUPS);
+  /** A link is no search, so the other list does not search for it. */
+  const words = $derived(parsed.kind === 'unsupported' || (isRepo(parsed) && parsed.explicit) ? '' : text.trim());
   const active = $derived([query.task, query.library].filter(Boolean).length);
 
   // Back, Forward and the palette change the address; the box follows.
@@ -47,30 +58,41 @@
   function change(patch: Partial<DiscoverQuery>) {
     const next = { ...query, ...patch };
     typed = next.q;
-    router.replace(
-      href.discover({ q: next.q, sort: next.sort === 'trending' ? '' : next.sort, task: next.task, library: next.library }),
-    );
+    router.replace(address(next));
   }
+
+  const address = (to: DiscoverQuery) =>
+    href.discover({ kind: to.kind, q: to.q, sort: to.sort === 'trending' ? '' : to.sort, task: to.task, library: to.library });
 
   function oninput() {
     clearTimeout(timer);
     // A link is not a search. It opens on Enter or with the button.
-    if (parsed.kind === 'unsupported' || (parsed.kind === 'model' && parsed.explicit)) return;
+    if (parsed.kind === 'unsupported' || (isRepo(parsed) && parsed.explicit)) return;
     timer = setTimeout(() => change({ q: text.trim() }), 350);
   }
 
   function submit(event: SubmitEvent) {
     event.preventDefault();
     clearTimeout(timer);
-    if (parsed.kind === 'model') router.go(href.model(parsed.id, parsed.revision));
+    if (isRepo(parsed)) router.go(href.repo(parsed.kind, parsed.id, parsed.revision));
     else if (parsed.kind !== 'unsupported') change({ q: text.trim() });
   }
 
   function onpaste(event: ClipboardEvent) {
-    const pasted = parseInput(event.clipboardData?.getData('text') ?? '');
-    if (pasted.kind !== 'model' || !pasted.explicit) return;
+    const repo = pastedRepo(event, kind);
+    if (!repo) return;
     event.preventDefault();
-    router.go(href.model(pasted.id, pasted.revision));
+    clearTimeout(timer);
+    router.go(href.repo(repo.kind, repo.id, repo.revision));
+  }
+
+  function ondrop(event: DragEvent) {
+    const link = droppedLink(event);
+    if (!link) return;
+    event.preventDefault();
+    clearTimeout(timer);
+    text = link;
+    input?.focus();
   }
 
   function onkeydown(event: KeyboardEvent) {
@@ -87,16 +109,16 @@
 {#snippet filterPanel()}
   <div class="space-y-5">
     <fieldset>
-      <legend class="eyebrow mb-2">{S.discover.libraries}</legend>
+      <legend class="eyebrow mb-2">{S.discover.libraries[kind]}</legend>
       <div class="flex flex-wrap gap-1.5">
-        {#each LIBRARIES as tag (tag)}
+        {#each libraries as tag (tag)}
           <button type="button" class="chip" aria-pressed={query.library === tag} onclick={() => change({ library: query.library === tag ? '' : tag })}>
             <span class="size-2 rounded-[3px] {FORMAT_DOTS[tag] ?? 'bg-tag-other'}" aria-hidden="true"></span>{libraryName(tag)}
           </button>
         {/each}
       </div>
     </fieldset>
-    {#each TASK_GROUPS as { group, tasks } (group)}
+    {#each groups as { group, tasks } (group)}
       <fieldset>
         <legend class="eyebrow mb-2"><span class="sr-only">{S.discover.tasks}: </span>{S.taskGroups[group]}</legend>
         <div class="flex flex-wrap gap-1.5">
@@ -112,11 +134,11 @@
   </div>
 {/snippet}
 
-<div class="hero border-b border-line bg-sunk">
-  <div class="page relative pt-19 pb-4 md:pt-18 md:pb-6">
-    <HeroArc />
+<div class="hero relative border-b border-line bg-sunk">
+  <HeroArc />
+  <div class="page relative pt-20 md:pt-19 md:pb-2">
     <div class="relative mx-auto max-w-2xl text-center">
-      <h1 tabindex="-1" class="text-2xl font-semibold tracking-tight text-balance sm:text-[2rem] sm:leading-tight">{S.discover.heading}</h1>
+      <h1 tabindex="-1" class="text-2xl font-semibold tracking-tight text-balance sm:text-[2rem] sm:leading-tight">{S.discover.heading[kind]}</h1>
       <form role="search" class="mt-5" onsubmit={submit}>
         <div class="search relative flex items-center rounded-2xl border border-control bg-surface shadow-pop">
           <Search size={20} class="pointer-events-none absolute left-4 text-ink-3" aria-hidden="true" />
@@ -125,12 +147,13 @@
             bind:value={text}
             {oninput}
             {onpaste}
+            {ondrop}
             type="text"
             inputmode="search"
             enterkeyhint="search"
             class="h-14 w-full min-w-0 rounded-2xl bg-transparent pr-2 pl-12 text-lg outline-none"
             placeholder={S.discover.searchPlaceholder}
-            aria-label={S.discover.searchLabel}
+            aria-label={S.discover.searchLabel[kind]}
             aria-keyshortcuts="/"
             aria-describedby="search-hint"
             autocomplete="off"
@@ -143,22 +166,36 @@
             </button>
           {/if}
           <button type="submit" class="btn btn-primary mr-2 min-h-10" disabled={parsed.kind === 'unsupported'}>
-            {#if parsed.kind === 'model' && parsed.explicit}<ArrowRight size={18} aria-hidden="true" />{/if}
-            <span class="max-sm:sr-only">{S.discover.submit}</span>
-            <Search size={18} class="sm:hidden" aria-hidden="true" />
+            {#if isRepo(parsed) && parsed.explicit}
+              <ArrowRight size={18} aria-hidden="true" /><span class="max-sm:sr-only">{S.discover.open}</span>
+            {:else}
+              <span class="max-sm:sr-only">{S.discover.submit}</span><Search size={18} class="sm:hidden" aria-hidden="true" />
+            {/if}
           </button>
         </div>
         <p id="search-hint" class="mt-3 min-h-6 text-sm" aria-live="polite">
           {#if parsed.kind === 'unsupported'}
             <span class="font-semibold text-danger">{S.discover.unsupported[parsed.what]}</span>
-          {:else if parsed.kind === 'model'}
-            <a class="link [overflow-wrap:anywhere]" href={href.model(parsed.id, parsed.revision)}>{S.discover.openModel(parsed.id)}</a>
+          {:else if isRepo(parsed)}
+            <a class="link [overflow-wrap:anywhere]" href={href.repo(parsed.kind, parsed.id, parsed.revision)}>{S.discover.openRepo(parsed.kind, parsed.id)}</a>
             <span class="text-ink-3 max-sm:hidden"> · {S.discover.openHint}</span>
           {/if}
         </p>
       </form>
     </div>
   </div>
+  <nav class="page relative" aria-label={S.kinds.label}>
+    <ul class="-ml-3 flex gap-1">
+      {#each KINDS as item (item.kind)}
+        {@const Icon = item.icon}
+        <li>
+          <a class="kind relative flex h-11 items-center gap-2 rounded-ctl px-3 font-semibold text-ink-2 hover:text-ink aria-[current=page]:text-ink" href={address({ ...query, kind: item.kind, q: item.kind === kind ? query.q : words, task: item.kind === kind ? query.task : '', library: item.kind === kind ? query.library : '' })} aria-current={item.kind === kind ? 'page' : undefined} onclick={() => clearTimeout(timer)}>
+            <Icon size={17} aria-hidden="true" />{S.kinds.many[item.kind]}
+          </a>
+        </li>
+      {/each}
+    </ul>
+  </nav>
 </div>
 
 <div class="page pt-6 pb-16">
@@ -168,7 +205,7 @@
 
     <section aria-labelledby="results-title" aria-busy={discover.status === 'loading'}>
       <div class="mb-3 flex flex-wrap items-center gap-x-4 gap-y-2.5">
-        <h2 id="results-title" class="min-w-0 text-xl font-semibold [overflow-wrap:anywhere]">{query.q ? S.discover.resultsFor(query.q) : S.discover.results}</h2>
+        <h2 id="results-title" class="min-w-0 text-xl font-semibold [overflow-wrap:anywhere]">{query.q ? S.discover.resultsFor(query.q) : S.kinds.many[kind]}</h2>
         <button type="button" class="btn btn-sm ml-auto lg:hidden" aria-expanded={showFilters} aria-controls="filters-narrow" aria-label={active ? S.discover.filtersCount(active) : S.discover.filters} onclick={() => (showFilters = !showFilters)}>
           <ListFilter size={16} aria-hidden="true" />{S.discover.filters}
           {#if active}<span class="nums inline-flex size-5 items-center justify-center rounded-full bg-sun text-2xs font-bold text-on-sun">{active}</span>{/if}
@@ -200,7 +237,7 @@
         </div>
       {/if}
 
-      <p class="sr-only" role="status">{discover.status === 'ready' ? S.discover.shown(discover.items.length) : discover.status === 'loading' ? S.common.loading : ''}</p>
+      <p class="sr-only" role="status">{discover.status === 'ready' ? S.discover.shown(kind, discover.items.length) : discover.status === 'loading' ? S.common.loading : ''}</p>
 
       {#if discover.status === 'error' && discover.error}
         <div class="card"><ErrorState error={discover.error} onretry={() => discover.load({ ...query }, true)} /></div>
@@ -212,18 +249,18 @@
         </ul>
       {:else if discover.items.length === 0}
         <div class="card">
-          <EmptyState title={S.discover.emptyTitle} text={S.discover.emptyText}>
+          <EmptyState title={S.discover.emptyTitle[kind]} text={S.discover.emptyText}>
             {#if active}<button type="button" class="btn" onclick={() => change({ task: '', library: '' })}>{S.discover.clearFilters}</button>{/if}
             {#if query.q}<button type="button" class="btn" onclick={() => change({ q: '' })}>{S.discover.clearSearch}</button>{/if}
           </EmptyState>
         </div>
       {:else}
         <ul class={['grid gap-3 transition-opacity xl:grid-cols-2', discover.status === 'loading' && 'opacity-50']} data-testid="models">
-          {#each discover.items as model (model.id)}<li class="min-w-0"><ModelCard {model} /></li>{/each}
+          {#each discover.items as model (model.kind + model.id)}<li class="min-w-0"><ModelCard {model} /></li>{/each}
         </ul>
         {#if discover.cursor}
           <div class="mt-6 flex flex-col items-center gap-2">
-            {#if discover.more === 'error'}<p role="alert" class="text-danger">{S.discover.moreFailed}</p>{/if}
+            {#if discover.more === 'error'}<p role="alert" class="text-danger">{S.discover.moreFailed[kind]}</p>{/if}
             <button type="button" class="btn" disabled={discover.more === 'loading'} onclick={() => discover.loadMore()}>
               {#if discover.more === 'loading'}<Spinner />{S.discover.loadingMore}{:else}{discover.more === 'error' ? S.common.retry : S.discover.loadMore}{/if}
             </button>
@@ -243,6 +280,14 @@
   }
   .search {
     box-shadow: 0 8px 28px -12px rgb(16 21 31 / 0.22);
+  }
+  .kind[aria-current='page']::after {
+    content: '';
+    position: absolute;
+    inset: auto 0.75rem 0;
+    height: 3px;
+    border-radius: 3px 3px 0 0;
+    background: var(--sun-strong);
   }
   .sort:has(:checked) {
     background: var(--surface);

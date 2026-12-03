@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use hgds_server::config::Secret;
-use hgds_server::hub::{HubClient, HubError, HubOptions};
+use hgds_server::db::RepoKind;
+use hgds_server::hub::{Credential, HubClient, HubError, HubOptions, TokenSource};
 use serde_json::Value;
 use url::Url;
 
@@ -37,7 +38,7 @@ async fn search_pages_with_the_hubs_cursor() {
     assert_eq!(
         page["items"][0],
         serde_json::json!({
-            "id": "org/model-0", "author": "org", "downloads": 1000, "likes": 0,
+            "kind": "model", "id": "org/model-0", "author": "org", "downloads": 1000, "likes": 0,
             "last_modified": "2026-01-01T00:00:00Z", "pipeline_tag": "text-generation",
             "library_name": "transformers", "tags": ["gguf"], "gated": false, "private": false
         })
@@ -142,7 +143,7 @@ async fn search_tolerates_sparse_results_and_gated_variants() {
     assert_eq!(
         page["items"][0],
         serde_json::json!({
-            "id": "gpt2", "author": null, "downloads": 0, "likes": 0, "last_modified": null,
+            "kind": "model", "id": "gpt2", "author": null, "downloads": 0, "likes": 0, "last_modified": null,
             "pipeline_tag": null, "library_name": null, "tags": [], "gated": true, "private": false
         })
     );
@@ -169,7 +170,114 @@ async fn search_errors_are_mapped() {
     }
 }
 
+#[tokio::test]
+async fn datasets_are_searched_with_their_own_parameters() {
+    let app = start_app().await;
+    let cookie = app.login().await;
+    let query = "kind=dataset&q=sp500&sort=likes&task=question-answering&library=parquet";
+    let (status, page) = get_json(&app, &cookie, &format!("/api/models?{query}")).await;
+    assert_eq!(status, 200, "{page}");
+    // The fake Hub sends a pipeline tag and a library even for a dataset.
+    assert_eq!(
+        page["items"][0],
+        serde_json::json!({
+            "kind": "dataset", "id": "org/model-0", "author": "org", "downloads": 1000,
+            "likes": 0, "last_modified": "2026-01-01T00:00:00Z", "pipeline_tag": null,
+            "library_name": null, "tags": ["gguf"], "gated": false, "private": false
+        })
+    );
+    let cursor = "cursor=Y3Vyc29yOjMw%3D%3D";
+    assert_eq!(page["next_cursor"], "Y3Vyc29yOjMw==");
+    let (status, page) = get_json(&app, &cookie, &format!("/api/models?{query}&{cursor}")).await;
+    assert_eq!((status, &page["next_cursor"]), (200, &Value::Null));
+    for sent in app.hub.requests() {
+        let sent = sent.path_and_query;
+        assert!(sent.starts_with("/api/datasets?"), "{sent}");
+        for part in [
+            "search=sp500",
+            "sort=likes",
+            "filter=task_categories%3Aquestion-answering&filter=format%3Aparquet",
+            "expand=author",
+            "expand=gated",
+            "expand=private",
+        ] {
+            assert!(sent.contains(part), "{part} missing in {sent}");
+        }
+        // The real Hub answers with an error to these.
+        for part in ["pipeline_tag", "library_name"] {
+            assert!(!sent.contains(part), "{part} in {sent}");
+        }
+    }
+    // Absent and `model` are the same.
+    for query in ["q=gpt", "kind=model&q=gpt"] {
+        let (_, page) = get_json(&app, &cookie, &format!("/api/models?{query}")).await;
+        assert_eq!(page["items"][0]["kind"], "model");
+        let sent = app.hub.requests().pop().unwrap().path_and_query;
+        assert!(sent.starts_with("/api/models?"), "{sent}");
+    }
+}
+
+#[tokio::test]
+async fn any_other_kind_is_refused() {
+    let app = start_app().await;
+    let cookie = app.login().await;
+    for kind in ["space", "Dataset", "datasets", "", "dataset%20"] {
+        for path in ["models?q=x", "model?id=fake/ok", "access?id=fake/ok"] {
+            let resp = app.get(&format!("/api/{path}&kind={kind}"), &cookie).await;
+            assert_eq!(resp.status(), 400, "{path} {kind}");
+            assert_eq!(error_code(resp).await, "invalid_request");
+        }
+    }
+    assert!(app.hub.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_model_cannot_have_the_owner_datasets() {
+    let app = start_app().await;
+    let cookie = app.login().await;
+    for id in ["datasets/x", "Datasets/x", "DATASETS/x", "datasets"] {
+        for path in ["model", "access"] {
+            for kind in ["", "&kind=model"] {
+                let resp = app
+                    .get(&format!("/api/{path}?id={id}{kind}"), &cookie)
+                    .await;
+                assert_eq!(resp.status(), 400, "{path} {id}");
+                assert_eq!(error_code(resp).await, "invalid_request");
+            }
+        }
+    }
+    assert!(app.hub.requests().is_empty());
+}
+
 // ---- model info ----
+
+#[tokio::test]
+async fn dataset_info_matches_the_contract() {
+    let app = start_app().await;
+    let cookie = app.login().await;
+    // Asked for after the model with the same id: the cache keeps them apart.
+    let (_, model) = get_json(&app, &cookie, "/api/model?id=fake/ok").await;
+    let (status, body) = get_json(&app, &cookie, "/api/model?id=fake/ok&kind=dataset").await;
+    assert_eq!(status, 200);
+    let mut expected = model.clone();
+    expected["kind"] = "dataset".into();
+    expected["pipeline_tag"] = Value::Null;
+    expected["library_name"] = Value::Null;
+    assert_eq!(body, expected);
+    assert_eq!(model["kind"], "model");
+    let sent = app.hub.requests();
+    assert_eq!(
+        sent[1].path_and_query,
+        "/api/datasets/fake/ok/revision/main?blobs=true"
+    );
+    // Both come from the cache now.
+    for (path, kind) in [("", "model"), ("&kind=dataset", "dataset")] {
+        let path = format!("/api/model?id=fake/ok{path}");
+        let (_, body) = get_json(&app, &cookie, &path).await;
+        assert_eq!(body["kind"], kind);
+    }
+    assert_eq!(app.hub.requests().len(), 2);
+}
 
 #[tokio::test]
 async fn model_info_matches_the_contract() {
@@ -180,7 +288,7 @@ async fn model_info_matches_the_contract() {
     assert_eq!(
         body,
         serde_json::json!({
-            "id": "fake/ok", "author": "fake", "commit": "1".repeat(40), "revision": "main",
+            "kind": "model", "id": "fake/ok", "author": "fake", "commit": "1".repeat(40), "revision": "main",
             "downloads": 12, "likes": 3, "last_modified": "2024-04-08T18:00:37Z",
             "pipeline_tag": "text-generation", "library_name": "transformers", "license": "mit",
             "tags": ["license:mit", "gguf"], "gated": false, "private": false, "total_size": 1791,
@@ -201,7 +309,10 @@ async fn model_info_matches_the_contract() {
 async fn model_info_keeps_blob_ids_and_lfs_hashes_for_the_downloader() {
     let app = start_app().await;
     let hub = hub_client(&app.hub, None);
-    let info = hub.model_info("fake/ok", "main").await.unwrap();
+    let info = hub
+        .model_info(RepoKind::Model, "fake/ok", "main")
+        .await
+        .unwrap();
     assert_eq!(info.commit, "1".repeat(40));
     assert_eq!(info.files[0].blob_id, "8".repeat(40));
     assert_eq!(info.files[0].sha256, None);
@@ -325,7 +436,10 @@ async fn slow_hub_times_out() {
     };
     let hub = HubClient::with_options(Url::parse(&app.hub.url()).unwrap(), None, options).unwrap();
     let started = std::time::Instant::now();
-    let err = hub.model_info("fake/slow", "main").await.unwrap_err();
+    let err = hub
+        .model_info(RepoKind::Model, "fake/slow", "main")
+        .await
+        .unwrap_err();
     assert!(matches!(err, HubError::Unavailable(m) if m.contains("in time")));
     assert!(started.elapsed() < Duration::from_secs(2));
 }
@@ -336,18 +450,34 @@ async fn slow_hub_times_out() {
 async fn model_info_is_cached_for_a_while() {
     let app = start_app().await;
     let hub = hub_client(&app.hub, None);
-    hub.model_info("fake/ok", "main").await.unwrap();
-    hub.model_info("fake/ok", "main").await.unwrap();
+    hub.model_info(RepoKind::Model, "fake/ok", "main")
+        .await
+        .unwrap();
+    hub.model_info(RepoKind::Model, "fake/ok", "main")
+        .await
+        .unwrap();
     assert_eq!(app.hub.requests().len(), 1);
     // Another revision is another entry.
-    hub.model_info("fake/ok", "refs/pr/2").await.unwrap();
+    hub.model_info(RepoKind::Model, "fake/ok", "refs/pr/2")
+        .await
+        .unwrap();
     assert_eq!(app.hub.requests().len(), 2);
     // A fresh lookup always asks the Hub and refreshes the cache.
-    hub.model_info_fresh("fake/ok", "main").await.unwrap();
+    hub.model_info_fresh(RepoKind::Model, "fake/ok", "main")
+        .await
+        .unwrap();
     assert_eq!(app.hub.requests().len(), 3);
     // Errors are not cached.
-    assert!(hub.model_info("fake/boom", "main").await.is_err());
-    assert!(hub.model_info("fake/boom", "main").await.is_err());
+    assert!(
+        hub.model_info(RepoKind::Model, "fake/boom", "main")
+            .await
+            .is_err()
+    );
+    assert!(
+        hub.model_info(RepoKind::Model, "fake/boom", "main")
+            .await
+            .is_err()
+    );
     assert_eq!(app.hub.requests().len(), 5);
 }
 
@@ -359,9 +489,13 @@ async fn cache_entries_expire() {
         ..HubOptions::default()
     };
     let hub = HubClient::with_options(Url::parse(&app.hub.url()).unwrap(), None, options).unwrap();
-    hub.model_info("fake/ok", "main").await.unwrap();
+    hub.model_info(RepoKind::Model, "fake/ok", "main")
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    hub.model_info("fake/ok", "main").await.unwrap();
+    hub.model_info(RepoKind::Model, "fake/ok", "main")
+        .await
+        .unwrap();
     assert_eq!(app.hub.requests().len(), 2);
 }
 
@@ -382,7 +516,9 @@ async fn token_is_sent_to_the_hub_base_only() {
 
     // Without a token nothing is sent.
     let hub = hub_client(&app.hub, None);
-    hub.model_info_fresh("fake/ok", "main").await.unwrap();
+    hub.model_info_fresh(RepoKind::Model, "fake/ok", "main")
+        .await
+        .unwrap();
     assert_eq!(app.hub.requests().last().unwrap().authorization, None);
 }
 
@@ -394,7 +530,7 @@ async fn token_does_not_follow_downloads_to_other_hosts() {
 
     // A file URL on the Hub host carries the token.
     let own = client
-        .resolve_url("fake/ok", &"1".repeat(40), "a/file.bin")
+        .resolve_url(RepoKind::Model, "fake/ok", &"1".repeat(40), "a/file.bin")
         .unwrap();
     assert_eq!(own.host_str(), Some("127.0.0.1"));
     let resp = client.download_request(&own).send().await.unwrap();
@@ -423,7 +559,7 @@ async fn token_does_not_follow_downloads_to_other_hosts() {
 async fn cdn_redirect_check(hub_server: &FakeHub, cdn: &FakeHub, client: &HubClient) {
     hub_server.set_redirect(format!("http://localhost:{}", cdn.addr.port()));
     let url = client
-        .resolve_url("fake/ok", &"1".repeat(40), "big.bin")
+        .resolve_url(RepoKind::Model, "fake/ok", &"1".repeat(40), "big.bin")
         .unwrap();
     let before = cdn.requests().len();
     let resp = client.download_request(&url).send().await.unwrap();
@@ -441,4 +577,42 @@ async fn cdn_redirect_check(hub_server: &FakeHub, cdn: &FakeHub, client: &HubCli
             .as_deref(),
         Some(format!("Bearer {HF_TOKEN}").as_str())
     );
+}
+
+// ---- change of the token ----
+
+#[tokio::test]
+async fn a_late_answer_for_the_old_token_is_not_cached() {
+    let hub = FakeHub::start().await;
+    let client = hub_client(&hub, Some("hf_old"));
+    // A clone, like the one of the queue.
+    let clone = client.clone();
+    let late =
+        tokio::spawn(async move { clone.model_info(RepoKind::Model, "fake/slow", "main").await });
+    while hub.requests().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let new = Credential::new(&Secret::new("hf_new"), TokenSource::Ui, None).unwrap();
+    client.set_credential(Some(new));
+    late.await.unwrap().unwrap();
+    client
+        .model_info(RepoKind::Model, "fake/slow", "main")
+        .await
+        .unwrap();
+    client
+        .model_info(RepoKind::Model, "fake/slow", "main")
+        .await
+        .unwrap();
+    let sent: Vec<_> = hub
+        .requests()
+        .into_iter()
+        .map(|r| r.authorization.unwrap())
+        .collect();
+    assert_eq!(sent, ["Bearer hf_old", "Bearer hf_new"]);
+}
+
+#[test]
+fn the_token_is_never_in_debug_output() {
+    let c = Credential::new(&Secret::new("hf_hidden"), TokenSource::Ui, None).unwrap();
+    assert!(!format!("{c:?}").contains("hf_hidden"));
 }

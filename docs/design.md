@@ -13,7 +13,7 @@ Face logo, emoji or mascot.
 | `SunArc` | The running download | The sun moves from left to right. Gray and hollow means waiting |
 | `RayDial` | Rows, cards, files | 12 rays (8 when small) light up with progress |
 | `EmptyState` | Empty and error screens | Rising sun: nothing here yet. Red outline: an error |
-| `HeroArc` | Discover | Decoration only |
+| `HeroArc` | Discover | Decoration only. The sun stands where it is at the local time (`lib/sun.ts`, place from the time zone) and has its color: red, orange, amber, yellow. At night a moon takes the path and the ticks are stars. Below 912 px the whole path is above the heading |
 
 Progress is always written as a number too. Color alone never carries a meaning.
 
@@ -31,7 +31,7 @@ Tailwind's own palette is off, so only these colors exist.
 | `sun` + `on-sun` | `#ffbe1a` `#1f1500` | `#ffc22e` `#1f1500` | Main button, badges |
 | `sun-strong` | `#d07300` | `#ffab1f` | Progress, focus ring, active tab |
 | `sun-ink`, `sun-soft`, `sun-line` | `#8a4f00` `#fff6de` `#f1d48a` | `#ffcd5e` `#271f0f` `#574318` | Amber text, selected, warnings |
-| `ok`, `danger`, `info` | `#14784a` `#b42318` `#1c5ccc` | `#54cb93` `#ff9184` `#86b4ff` | States, each with a `-soft` background |
+| `ok`, `danger`, `info` | `#14784a` `#b42318` `#1c5ccc` | `#54cb93` `#ff9184` `#86b4ff` | States, each with a `-soft` background and a `-line` border |
 | `tag-text/vision/audio/multi` | blue, violet, teal, pink | lighter forms | Icons of tasks and formats |
 
 - Text: Source Sans 3, 16 px. Names, paths and commits: IBM Plex Mono. Numbers have equal width.
@@ -55,8 +55,11 @@ The storage status is in the header at every width. The smallest supported width
 - Classes in `app.css`: `btn`, `card`, `chip`, `input`, `link`, `skeleton`, `modal`.
 - `Dialog` is a native modal `<dialog>`. Tab stays inside, Escape closes, focus goes back.
   `confirm.ask()` opens the one shared question box.
-- `Notice` (info, warning, error), `ErrorState` (explains an error code), `EmptyState`.
+- `Notice` (info, success, warning, error), `ErrorState` (explains an error code), `EmptyState`.
+- `KindTag` marks a dataset. A model has no mark. `lib/datasets.ts` knows the files and tags of datasets.
 - `FileTree`, `Presets`, `SpaceMeter`: choosing files. `JobHero`, `JobRow`, `JobFiles`: downloads.
+- `TokenSettings`, `AccessProfileForm`: sections of Settings. `AccessPanel`, `AccessDialog`: access to a gated model or dataset.
+- `PlainText`: text of strangers (`lib/untrusted.ts`), as text nodes and https links only.
 - `Palette`: Ctrl/Cmd+K. `/` focuses the search on Discover.
 
 ## Decisions
@@ -84,6 +87,17 @@ The storage status is in the header at every width. The smallest supported width
   and other helpers are never the start choice and are no preset beside a model; they stay in the file list.
   If no file is clearly the model, nothing is selected and the page says so. Without GGUF and large
   safetensors files: all files. `e2e/defaults.spec.ts` checks 44 real file lists.
+- **Models and datasets** share the pages. The switch on Discover is in the address (`#/?kind=dataset`), and a dataset
+  page is `#/dataset/owner/name`. Everything is found by kind and id, because the two can have the same id. What a
+  screen reader says ends with "(dataset)". A job without a kind is a model.
+- **Dataset presets**: all files (the start choice), one file format, or one part (train, validation, test) from the
+  file names. README and license files are always added. No rule about weights or quantizations applies.
+- **Links**: `lib/modelref.ts` reads them. A pasted link opens its page at once, in the search and in Ctrl/Cmd+K. A
+  typed or dropped one opens with Enter or the button. A paste into other text opens nothing, unless it completes one
+  link. `owner/name` alone means the kind that Discover shows; the palette offers both.
+- **Thousands of files**: folders start closed above 200 files, and a folder with one thing in it is one row with it.
+  Rows come in pages of 300. The choice is one new set for each click. A running download sorts its list once, draws
+  6 or 10 files, and adds 100 for each click. `e2e/datasets.spec.ts` has time limits with 5043 files.
 - **Space**: free space minus the reserve minus what unfinished downloads still need. Too large is a
   warning, not a block, because files that already exist are skipped. The server decides.
 - **Clicking Cancel asks first.** The question says that unfinished files are deleted and that finished
@@ -97,6 +111,22 @@ The storage status is in the header at every width. The smallest supported width
 - **The library counts folders**, not downloads. A file that two downloads share counts once.
 - **The event stream wins.** An answer to a click is ignored if an event about the same job came in
   between, because the event is newer.
+- **A typed token is forgotten** when it is saved, when the user cancels, when its field is hidden and when the page
+  closes. It is never in the browser storage. If the answer to a save is lost, the settings are loaded again to see if
+  it was saved.
+- **Only a click on the button sends an access form.** The dialog has no `<form>`, so Enter in a field does nothing. The
+  text beside the button says what it does, because the authors choose its label.
+- **An answer that its control cannot show counts as missing**, so nothing is sent unseen.
+- **A lost answer to an access request**: nothing can be sent until the state is known, so the user does not send twice.
+  The dialog and, after it is closed, the panel have a button that asks for the state. Closing asks too.
+- **The browser can close a dialog without asking** (several Escapes). `Dialog` opens it again if its owner keeps it, as
+  while an access request is on its way.
+- **New terms**: the form on the screen never changes by itself, and its `form_id` is what is sent. If the authors
+  changed it, the dialog loads the new form, says that nothing was sent, keeps what was written, and waits. All boxes
+  are off again, also those that the profile ticks: they were a yes to the old text. Below the new text is one more,
+  "I have read the new terms". Without it nothing is sent, so a second click cannot accept a text that nobody read.
+- **The words of model authors** (terms, title, button) lose all tags. A link shows its real host when its text does not.
+- **Links to a section of Settings**: `#/settings?section=token` or `access`. The focus moves to its title.
 - **Old model names**: the Hub redirects them. The page shows the new name, which the folder also uses.
 - **Toasts stay above the download bar**, so they never cover its button.
 - **Theme**: follows the system; the choice is stored as `hgds.theme`. `public/theme.js` sets it before

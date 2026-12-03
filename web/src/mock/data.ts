@@ -1,4 +1,4 @@
-import type { Job, JobFile, ModelDetail, ModelFile, ModelSummary } from '../lib/api/types';
+import type { Job, JobFile, ModelDetail, ModelFile, ModelSummary, RepoKind } from '../lib/api/types';
 
 export const NOW = Date.now();
 export const ago = (minutes: number): string => new Date(NOW - minutes * 60_000).toISOString();
@@ -68,6 +68,7 @@ const summary = (
   minutes: number,
   extra: Partial<ModelSummary> = {},
 ): ModelSummary => ({
+  kind: 'model',
   id,
   author: id.includes('/') ? id.split('/')[0]! : null,
   downloads,
@@ -103,6 +104,61 @@ for (let i = 1; i <= 34; i += 1) {
   models.push(
     summary(`community-${(i % 5) + 1}/finetune-${String(i).padStart(2, '0')}-8b`, 'text-generation', i % 2 ? 'transformers' : 'gguf', [i % 2 ? 'safetensors' : 'gguf', 'license:apache-2.0'], 90_000 - i * 2400, 400 - i * 9, 1000 * i),
   );
+}
+
+const data = (id: string, tags: string[], downloads: number, likes: number, minutes: number, extra: Partial<ModelSummary> = {}): ModelSummary =>
+  summary(id, null, null, tags, downloads, likes, minutes, { kind: 'dataset', ...extra });
+
+const tags = (format: string, size: string, tasks: string[], license = 'mit'): string[] => [
+  ...tasks.map((task) => `task_categories:${task}`),
+  `format:${format}`,
+  `size_categories:${size}`,
+  `license:${license}`,
+  'region:us',
+];
+
+export const MANY_FILES = 'marketlab/ticks-by-day';
+
+export const datasets: ModelSummary[] = [
+  data(MANY_FILES, tags('parquet', '10M<n<100M', ['time-series-forecasting', 'tabular-regression']), 48_210, 62, 190),
+  data('northwind/instruct-mix-2', tags('parquet', '1M<n<10M', ['text-generation', 'question-answering'], 'apache-2.0'), 912_440, 2210, 3100),
+  // The same id as a model: the two must never be mixed up.
+  data('northwind/Aurora-30B-Instruct', tags('json', '10K<n<100K', ['text-generation'], 'apache-2.0'), 12_004, 88, 5200),
+  data('quiz-mini', tags('parquet', '100K<n<1M', ['question-answering'], 'cc-by-4.0'), 5_410_220, 1420, 420_000),
+  data('meridian-ai/solstice-prompts', tags('json', 'n<1K', ['text-generation'], 'other'), 8110, 301, 900, { gated: true }),
+  data('opticon/street-objects', tags('webdataset', '1M<n<10M', ['object-detection', 'image-segmentation'], 'cc-by-nc-4.0'), 77_300, 640, 12_000),
+  data('openvoice/radio-hours', tags('audiofolder', '100K<n<1M', ['automatic-speech-recognition']), 33_812, 190, 60_000),
+  data('cartograph/parallel-corpus', tags('csv', '10M<n<100M', ['translation']), 140_900, 515, 88_000),
+  data('halden/code-review-comments-with-a-very-long-dataset-name-for-layout-tests', tags('json', '1M<n<10M', ['text-generation'], 'apache-2.0'), 9022, 41, 70),
+  data('archive/old-letters', [], 310, 2, 900_000),
+];
+
+for (let i = 1; i <= 24; i += 1) {
+  datasets.push(data(`community-${(i % 5) + 1}/survey-${String(i).padStart(2, '0')}`, tags(i % 2 ? 'csv' : 'parquet', '1K<n<10K', ['text-classification']), 9000 - i * 240, 90 - i * 3, 1400 * i));
+}
+
+/** Trading days: 5040 of them, like `year=2007/date=2007-06-27/part-0.parquet`. */
+function ticks(): ModelFile[] {
+  const files = [file('.gitattributes', 2461), file('README.md', 13_752), file('manifest.csv', 783_039, false)];
+  for (let i = 0; i < 5040; i += 1) {
+    const year = 2007 + Math.floor(i / 252);
+    const day = new Date(Date.UTC(year, 0, 2 + Math.floor((i % 252) * 1.44))).toISOString().slice(0, 10);
+    files.push(file(`year=${year}/date=${day}/part-0.parquet`, 300_000 + ((i * 7919) % 90_000), true));
+  }
+  return files;
+}
+
+function dataFiles(id: string): ModelFile[] {
+  if (id === MANY_FILES) return ticks();
+  if (id === 'northwind/instruct-mix-2') {
+    const part = (name: string, n: number, size: number) =>
+      Array.from({ length: n }, (_, i) => file(`data/${name}-${String(i).padStart(5, '0')}-of-${String(n).padStart(5, '0')}.parquet`, size));
+    return [file('.gitattributes', 2310), file('README.md', 9411), file('LICENSE', 11_357), ...part('train', 12, 243 * MB), ...part('validation', 1, 61 * MB), ...part('test', 2, 48 * MB), file('raw/export.jsonl.gz', 1.9 * GB), file('raw/export.csv', 2.2 * GB)];
+  }
+  if (id === 'opticon/street-objects') {
+    return [file('README.md', 4021), file('labels.json', 24 * MB), ...Array.from({ length: 24 }, (_, i) => file(`shards/street-${String(i).padStart(6, '0')}.tar`, 1.02 * GB)), file('preview/one.jpg', 210_331), file('preview/drive.mp4', 8.1 * MB)];
+  }
+  return [file('.gitattributes', 2310), file('README.md', 5120), file('train.jsonl', 88 * MB), file('test.jsonl', 9 * MB), file('dataset_infos.json', 1204)];
 }
 
 export const sha = (seed: string): string => {
@@ -155,11 +211,13 @@ function filesFor(model: ModelSummary): ModelFile[] {
   ];
 }
 
+const seed = (kind: RepoKind, id: string) => (kind === 'dataset' ? `datasets/${id}` : id);
+
 export function detail(model: ModelSummary, revision: string): ModelDetail {
-  const files = filesFor(model);
+  const files = model.kind === 'dataset' ? dataFiles(model.id) : filesFor(model);
   return {
     ...model,
-    commit: sha(model.id + revision),
+    commit: sha(seed(model.kind, model.id) + revision),
     revision,
     license: model.tags.find((tag) => tag.startsWith('license:'))?.slice(8) ?? null,
     total_size: files.reduce((sum, item) => sum + item.size, 0),
@@ -196,11 +254,12 @@ export function makeJob(
     });
   return {
     id: `job-${counter}`,
+    kind: model.kind,
     model_id: model.id,
     revision: 'main',
-    commit: sha(`${model.id}main`),
+    commit: sha(`${seed(model.kind, model.id)}main`),
     root: '/mnt/models',
-    destination: `/mnt/models/${model.id}`,
+    destination: `/mnt/models/${seed(model.kind, model.id)}`,
     state: 'queued',
     wait_reason: null,
     error: null,

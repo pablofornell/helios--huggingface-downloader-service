@@ -6,3 +6,4 @@ web/test-results
 web/playwright-report
 .env
 apps/desktop/src-tauri/gen
+.dccs/

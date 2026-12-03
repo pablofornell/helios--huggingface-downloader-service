@@ -1,8 +1,10 @@
 //! Integration tests: the real router served on an ephemeral port, talking to a fake Hub.
 
+mod access;
 mod api_app;
 mod auth;
 mod common;
+mod datasets;
 mod events;
 mod hub;
 mod jobs;
@@ -11,4 +13,5 @@ mod settings;
 #[allow(dead_code)]
 #[path = "../engine/support.rs"]
 mod support;
+mod token;
 mod web;

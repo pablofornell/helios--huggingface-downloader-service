@@ -70,6 +70,24 @@ class Session {
     }
   }
 
+  async saveToken(token: string): Promise<void> {
+    await this.#replaceSettings(() => api.saveToken(token));
+  }
+
+  async removeToken(): Promise<void> {
+    await this.#replaceSettings(() => api.removeToken());
+  }
+
+  async #replaceSettings(ask: () => Promise<Settings>): Promise<void> {
+    this.#change += 1;
+    try {
+      const settings = await ask();
+      if (this.phase === 'signed_in') this.settings = settings;
+    } finally {
+      this.#change += 1;
+    }
+  }
+
   #showParallel(parallel_files: number | undefined): void {
     if (this.settings && parallel_files) this.settings = { ...this.settings, parallel_files };
   }

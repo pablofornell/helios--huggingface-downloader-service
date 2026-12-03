@@ -29,8 +29,11 @@ EnvironmentFile=/etc/hgds/hgds.env
 Environment=HGDS_DATA_DIR=/var/lib/hgds
 ExecStart=/usr/local/bin/hgds-server
 WorkingDirectory=/var/lib/hgds
-# Creates /var/lib/hgds (owned by hgds) and keeps it across restarts.
+# Creates /var/lib/hgds (owned by hgds) and keeps it across restarts. Nobody else may read
+# it: it has the token and personal answers. systemd also sets the mode of an old folder.
 StateDirectory=hgds
+StateDirectoryMode=0700
+# For the downloads: other programs read them.
 UMask=0022
 Restart=on-failure
 RestartSec=5

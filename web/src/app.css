@@ -56,8 +56,23 @@
   --sun-line: #f1d48a;
   --on-sun: #1f1500;
 
+  /* The hero's sun by its height, and the moon. `-line` is the form for thin lines (3:1). */
+  --sky-rise: #e2452b;
+  --sky-low: #f27522;
+  --sky-gold: #fb9d18;
+  --sky-noon: #ffc021;
+  --sky-dusk: #8a6590;
+  --sky-night: #7486ab;
+  --sky-rise-line: #c93a22;
+  --sky-low-line: #cf5410;
+  --sky-gold-line: #cc6500;
+  --sky-noon-line: #c47a00;
+  --sky-dusk-line: #8a6590;
+  --sky-night-line: #7486ab;
+
   --ok: #14784a;
   --ok-soft: #e8f6ee;
+  --ok-line: #bfe3cf;
   --danger: #b42318;
   --danger-soft: #fef1ef;
   --danger-line: #f3c4be;
@@ -97,8 +112,22 @@
   --sun-line: #574318;
   --on-sun: #1f1500;
 
+  --sky-rise: #ff5f42;
+  --sky-low: #ff8132;
+  --sky-gold: #ffa628;
+  --sky-noon: #ffcc3d;
+  --sky-dusk: #c3a0c9;
+  --sky-night: #b4c4e6;
+  --sky-rise-line: #f4553a;
+  --sky-low-line: #f9772a;
+  --sky-gold-line: #ff9b1f;
+  --sky-noon-line: #ffb92e;
+  --sky-dusk-line: #9a7fa6;
+  --sky-night-line: #7288b4;
+
   --ok: #54cb93;
   --ok-soft: #0f271c;
+  --ok-line: #23533b;
   --danger: #ff9184;
   --danger-soft: #2c1615;
   --danger-line: #5d2a27;
@@ -140,6 +169,7 @@
   --color-on-sun: var(--on-sun);
   --color-ok: var(--ok);
   --color-ok-soft: var(--ok-soft);
+  --color-ok-line: var(--ok-line);
   --color-danger: var(--danger);
   --color-danger-soft: var(--danger-soft);
   --color-danger-line: var(--danger-line);
@@ -208,6 +238,8 @@
     outline-offset: 2px;
   }
   h1:focus,
+  h2:focus,
+  h3:focus,
   main:focus {
     outline: none;
   }

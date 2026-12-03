@@ -1,7 +1,8 @@
 import { api, ApiError } from '../api/client';
-import type { ModelSummary, SortKey } from '../api/types';
+import type { ModelSummary, RepoKind, SortKey } from '../api/types';
 
 export interface DiscoverQuery {
+  kind: RepoKind;
   q: string;
   sort: SortKey;
   task: string;
@@ -13,6 +14,7 @@ const SORTS: SortKey[] = ['trending', 'downloads', 'likes', 'modified'];
 export function readQuery(params: URLSearchParams): DiscoverQuery {
   const sort = params.get('sort') as SortKey | null;
   return {
+    kind: params.get('kind') === 'dataset' ? 'dataset' : 'model',
     q: params.get('q') ?? '',
     sort: sort && SORTS.includes(sort) ? sort : 'trending',
     task: params.get('task') ?? '',
@@ -43,6 +45,11 @@ class Discover {
     const abort = new AbortController();
     this.#abort = abort;
     this.#key = key;
+    // Models never stand under the title of datasets, not even while the new list loads.
+    if (this.#query?.kind !== query.kind) {
+      this.items = [];
+      this.cursor = null;
+    }
     this.#query = query;
     this.status = 'loading';
     this.more = 'idle';
@@ -50,7 +57,8 @@ class Discover {
     try {
       const page = await api.models(query, abort.signal);
       if (abort !== this.#abort) return;
-      this.items = page.items;
+      this.items = [];
+      this.#add(page.items, query.kind);
       this.cursor = page.next_cursor;
       this.status = 'ready';
       this.#loadedAt = Date.now();
@@ -63,16 +71,22 @@ class Discover {
     }
   }
 
+  /** Each repository once. The Hub list can move between two pages. */
+  #add(found: ModelSummary[], kind: RepoKind): void {
+    const known = new Map(this.items.map((item) => [item.id, item]));
+    for (const item of found) if (!known.has(item.id)) known.set(item.id, { ...item, kind });
+    this.items = [...known.values()];
+  }
+
   async loadMore(): Promise<void> {
     if (!this.cursor || !this.#query || this.more === 'loading') return;
     const abort = this.#abort;
+    const { kind } = this.#query;
     this.more = 'loading';
     try {
       const page = await api.models({ ...this.#query, cursor: this.cursor }, abort?.signal);
       if (abort !== this.#abort) return;
-      const known = new Set(this.items.map((item) => item.id));
-      // The Hub list can move between two pages.
-      this.items = [...this.items, ...page.items.filter((item) => !known.has(item.id))];
+      this.#add(page.items, kind);
       this.cursor = page.next_cursor;
       this.more = 'idle';
     } catch (error) {

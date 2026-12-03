@@ -1,3 +1,4 @@
+import { holds } from '../e2e/helpers';
 import { addSmall, expect, expectSaved, otherBrowser, signIn, test } from './fixtures';
 
 test('first run: test, initialize and use a folder', async ({ page, hgds }) => {
@@ -107,14 +108,16 @@ test.describe('with a token', () => {
     const model = hub.add('acme/gated', { 'model.safetensors': 200_000, 'config.json': '{}' }, { gated: 'manual' });
     await signIn(page, server, '#/settings');
     await expect(page.getByText('A token is set', { exact: true })).toBeVisible();
+    await expect(page.getByTestId('token')).toContainText('From HF_TOKEN');
+    expect(await holds(page, 'hf_test_token')).toBe(false);
     await page.goto(`${server.url}/#/model/acme/gated`);
-    await expect(page.getByText('Your Hugging Face account must have access.')).toBeVisible();
+    await expect(page.getByText('You have access to this model')).toBeVisible();
     await page.getByRole('button', { name: 'Download', exact: true }).click();
     await expect(page.getByText('This model is in your library')).toBeVisible({ timeout: 30_000 });
     await expectSaved(server, model);
     const tokens = (origin: string) => new Set(hub.log.filter((item) => item.origin === origin).map((item) => item.token));
     expect([...tokens('hub')]).toEqual(['Bearer hf_test_token']);
     expect([...tokens('cdn')]).toEqual([null]);
-    expect(await page.content()).not.toContain('hf_test_token');
+    expect(await holds(page, 'hf_test_token')).toBe(false);
   });
 });

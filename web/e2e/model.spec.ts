@@ -107,11 +107,7 @@ test('without a folder the bar leads to settings', async ({ page }) => {
   await expect(page.getByRole('heading', { name: 'Settings', level: 1 })).toBeVisible();
 });
 
-test('gated, forbidden, missing, empty and loading', async ({ page }) => {
-  await open(page, '#/model/meridian-ai/Solstice-70B', 'gated');
-  await expect(page.getByText('No Hugging Face token is set on the server')).toBeVisible();
-  await open(page, '#/model/meridian-ai/Solstice-70B', 'empty');
-  await expect(page.getByText('Your Hugging Face account must have access')).toBeVisible();
+test('forbidden, missing, empty and loading', async ({ page }) => {
   await open(page, '#/model/a/b', 'hf-forbidden');
   await expect(page.getByRole('heading', { name: 'Hugging Face refused access' })).toBeVisible();
   await open(page, '#/model/a/b', 'default');

@@ -80,13 +80,6 @@ for (const order of ['before', 'after'] as const) {
   });
 }
 
-test('token state', async ({ page }) => {
-  await open(page, '#/settings');
-  await expect(page.getByText('A token is set')).toBeVisible();
-  await open(page, '#/settings', 'no-token');
-  await expect(page.getByText('No token is set')).toBeVisible();
-});
-
 for (const [scenario, text] of [
   ['not-initialized', 'The download folder is not initialized'],
   ['unavailable', 'The download folder is not reachable'],

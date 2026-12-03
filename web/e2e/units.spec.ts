@@ -1,7 +1,8 @@
 import { expect, test } from '@playwright/test';
-import { buildPresets, fileKind, pickProjector, quantSets } from '../src/lib/files';
+import { dataKind, dataPresets, dataSplit, rowsOf, tagValues } from '../src/lib/datasets';
+import { buildPresets, buildTree, countSelected, fileKind, pickProjector, quantSets, visibleRows } from '../src/lib/files';
 import { bytes, duration, percent } from '../src/lib/format';
-import { parseInput } from '../src/lib/modelref';
+import { folderOf, hubUrl, parseInput, repoKey } from '../src/lib/modelref';
 
 const f = (path: string, size = 10) => ({ path, size, lfs: true });
 
@@ -86,11 +87,104 @@ test('model references', () => {
   for (const page of ['', 'models', 'models?search=gpt2', 'docs', 'docs/hub', 'tasks', 'papers', 'blog', 'pricing', 'settings/tokens', 'Models', 'chat', 'collections/a/b', 'login']) {
     expect(parseInput(`https://huggingface.co/${page}`), page).toMatchObject({ kind: 'unsupported', what: 'link' });
   }
-  expect(parseInput('huggingface.co/datasets')).toMatchObject({ kind: 'unsupported', what: 'dataset' });
+  expect(parseInput('huggingface.co/datasets')).toMatchObject({ kind: 'unsupported', what: 'link' });
+  expect(parseInput('https://huggingface.co/datasets?sort=downloads')).toMatchObject({ kind: 'unsupported', what: 'link' });
   expect(parseInput('huggingface.co/spaces')).toMatchObject({ kind: 'unsupported', what: 'space' });
+  // Pages that only datasets have. They do not mean the model `a`.
+  for (const page of ['viewer', 'viewer/default/train', 'sql-console', 'embed/viewer']) {
+    expect(parseInput(`https://huggingface.co/a/${page}`), page).toEqual({ kind: 'unsupported', what: 'link' });
+  }
+  expect(parseInput('https://huggingface.co/a/b/viewer')).toMatchObject({ kind: 'model', id: 'a/b' });
+  expect(parseInput('https://huggingface.co/gpt2/discussions')).toMatchObject({ kind: 'model', id: 'gpt2' });
   expect(parseInput('llama 3')).toMatchObject({ kind: 'text' });
   expect(parseInput('a/b/c')).toMatchObject({ kind: 'text' });
   expect(parseInput('../x')).toMatchObject({ kind: 'text' });
+});
+
+test('dataset references', () => {
+  const id = 'voigtstefan/sp500';
+  for (const start of ['https://huggingface.co/', 'http://huggingface.co/', 'huggingface.co/', 'https://www.huggingface.co/', 'www.huggingface.co/', 'https://hf.co/', 'hf.co/', 'HTTPS://HuggingFace.co/', '//hf.co/', '']) {
+    for (const [end, revision] of [
+      ['', null],
+      ['/', null],
+      ['?library=pandas', null],
+      ['#dataset-card', null],
+      ['/viewer', null],
+      ['/viewer/default/train?p=2', null],
+      ['/discussions', null],
+      ['/discussions/3#x', null],
+      ['/tree/main', 'main'],
+      ['/tree/main/year=2007', 'main'],
+      ['/tree/v1.0?x=1', 'v1.0'],
+      ['/blob/v2/year=2007/date=2007-06-27/part-0.parquet', 'v2'],
+      ['/resolve/main/manifest.csv?download=true', 'main'],
+      ['/raw/main/README.md', 'main'],
+      ['/tree/refs%2Fpr%2F1', 'refs/pr/1'],
+      ['/tree/refs/pr/1', 'refs/pr/1'],
+      ['/blob/refs/convert/parquet/default/train/0000.parquet', 'refs/convert/parquet'],
+    ] as const) {
+      for (const name of [id, 'squad']) {
+        const text = `${start}datasets/${name}${end}`;
+        if (start || !/[?#]/.test(end)) expect(parseInput(text), text).toEqual({ kind: 'dataset', id: name, revision, explicit: true });
+      }
+    }
+  }
+  expect(parseInput(` https://huggingface.co/datasets/${id}\n`)).toMatchObject({ kind: 'dataset', id });
+  expect(parseInput(`datasets/${id}@v1`)).toMatchObject({ kind: 'dataset', id, revision: 'v1' });
+  expect(parseInput(`https://huggingface.co/datasets/${id}.git`)).toMatchObject({ kind: 'dataset', id });
+  // owner/name alone means what the user looks at.
+  expect(parseInput(id, 'dataset')).toEqual({ kind: 'dataset', id, revision: null, explicit: false });
+  expect(parseInput(`https://huggingface.co/${id}`, 'dataset')).toMatchObject({ kind: 'model', explicit: true });
+  expect(parseInput('spaces/a/b')).toMatchObject({ kind: 'unsupported', what: 'space' });
+  for (const text of ['my datasets/a b', 'datasets/', 'foo https://huggingface.co/datasets/a/b', 'a datasets/b/c']) {
+    expect(parseInput(text).kind, text).toBe('text');
+  }
+  for (const text of ['https://huggingface.co/datasets/../x', 'https://huggingface.co/datasets/a%2Fb/c', 'https://evil.example/huggingface.co/datasets/a/b', 'https://huggingface.co@evil.example/datasets/a/b', 'https://huggingface.co.evil.example/datasets/a/b', 'https://huggingface.co:8443x/datasets/a/b']) {
+    expect(parseInput(text), text).toMatchObject({ kind: 'unsupported', what: 'link' });
+  }
+});
+
+test('addresses: a model and a dataset with the same id stay apart', () => {
+  expect(hubUrl('model', 'a/b')).toBe('https://huggingface.co/a/b');
+  expect(hubUrl('dataset', 'a/b', 'refs/pr/1')).toBe('https://huggingface.co/datasets/a/b/tree/refs%2Fpr%2F1');
+  expect(folderOf('dataset', 'squad')).toBe('datasets/squad');
+  expect(repoKey('model', 'a/b')).not.toBe(repoKey('dataset', 'a/b'));
+});
+
+test('dataset files: kinds, parts and choices', () => {
+  expect(['a/x.parquet', 'x.jsonl.gz', 'x.tsv', 'x.txt', 'x.PNG', 'x.flac', 's/0.tar', 'x.zip', 'README.md', 'dataset_infos.json', 'x.py', '.gitattributes', 'x.bin'].map(dataKind)).toEqual([
+    'parquet', 'json', 'csv', 'text', 'image', 'audio', 'archive', 'archive', 'doc', 'doc', 'doc', 'other', 'other',
+  ]);
+  // Only whole names and text files are documents. Data can have such words in its name.
+  expect(['README', 'readme.txt', 'LICENSE', 'licence.md', 'x/NOTICE.txt', 'CITATION.cff', 'changelog.rst', 'state.json'].map(dataKind)).toEqual(Array(8).fill('doc'));
+  expect(['citations.parquet', 'license_plates.tar', 'notices/noticeboard.csv', 'citation.parquet', 'license.zip', 'changelog.jsonl', 'readme_texts.txt', 'paper.pdf', 'license.pdf', 'copying.mp4'].map(dataKind)).toEqual([
+    'parquet', 'archive', 'csv', 'parquet', 'archive', 'json', 'text', 'other', 'other', 'video',
+  ]);
+  expect([...dataPresets([f('citations.parquet', 99), f('a.csv'), f('b.pdf', 50), f('README.md')]).find((one) => one.id === 'format:csv')!.paths]).toEqual(['a.csv', 'README.md']);
+  expect(tagValues(['format:csv', 'format:json', 'format:csv'], 'format')).toEqual(['csv', 'json']);
+  expect(['data/train-00000-of-00005.parquet', 'test/x.csv', 'dev.jsonl', 'train/part_test.csv', 'contest/x.csv', 'trainer.csv', 'x/validation/a/b.json'].map(dataSplit)).toEqual([
+    'train', 'test', 'validation', 'test', null, null, 'validation',
+  ]);
+  const presets = dataPresets([f('README.md'), f('.gitattributes'), f('train.csv', 30), f('test.csv', 5), f('raw/all.jsonl', 99)]);
+  expect(presets.map((one) => one.id)).toEqual(['all', 'format:json', 'format:csv', 'split:train', 'split:test']);
+  expect([...presets[3]!.paths]).toEqual(['train.csv', 'README.md']);
+  expect(presets.filter((one) => one.recommended).map((one) => one.id)).toEqual(['all']);
+  // Nothing to choose, and nothing about weights.
+  expect(dataPresets([f('a.parquet'), f('b.parquet')]).map((one) => one.id)).toEqual(['all']);
+  expect(dataPresets([f('m-Q4_K_M.gguf'), f('m.safetensors')]).map((one) => one.id)).toEqual(['all']);
+  expect([rowsOf(['size_categories:10M<n<100M']), rowsOf(['size_categories:n<1K']), rowsOf(['size_categories:n>1T']), rowsOf([])]).toEqual(['10M–100M', 'under 1K', 'over 1T', null]);
+});
+
+test('a tree of thousands of files joins folders that hold one thing', () => {
+  const files = [f('README.md'), f('year=2007/date=1/part-0.parquet'), f('year=2007/date=2/part-0.parquet'), f('year=2008/date=1/a/b.parquet'), f('year=2008/date=1/a/c.parquet')];
+  const rows = visibleRows(buildTree(files, 'name', false, true), () => true).map(({ node, depth }) => `${depth} ${node.type} ${node.name}`);
+  expect(rows).toEqual([
+    '0 folder year=2007', '1 file date=1/part-0.parquet', '1 file date=2/part-0.parquet',
+    '0 folder year=2008/date=1/a', '1 file b.parquet', '1 file c.parquet',
+    '0 file README.md',
+  ]);
+  const counts = countSelected(files, new Set(['year=2008/date=1/a/b.parquet', 'README.md']));
+  expect([counts.get(''), counts.get('year=2008'), counts.get('year=2008/date=1/a'), counts.get('year=2007')]).toEqual([2, 1, 1, undefined]);
 });
 
 test('numbers', () => {

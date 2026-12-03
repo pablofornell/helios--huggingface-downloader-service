@@ -30,11 +30,26 @@ export const TASK_GROUPS: { group: Exclude<Group, 'other'>; tasks: string[] }[] 
   { group: 'audio', tasks: ['text-to-speech', 'automatic-speech-recognition', 'text-to-audio', 'audio-classification'] },
 ];
 
+/** The same for datasets: values of `task_categories`. */
+export const DATA_TASK_GROUPS: { group: Group; tasks: string[] }[] = [
+  {
+    group: 'text',
+    tasks: ['text-generation', 'question-answering', 'text-classification', 'token-classification', 'text-retrieval', 'translation', 'summarization', 'feature-extraction'],
+  },
+  { group: 'multi', tasks: ['image-text-to-text', 'visual-question-answering', 'image-to-text', 'video-text-to-text'] },
+  { group: 'vision', tasks: ['image-classification', 'object-detection', 'image-segmentation', 'text-to-image', 'text-to-video'] },
+  { group: 'audio', tasks: ['automatic-speech-recognition', 'text-to-speech', 'audio-classification'] },
+  { group: 'other', tasks: ['tabular-classification', 'tabular-regression', 'table-question-answering', 'time-series-forecasting', 'reinforcement-learning', 'robotics'] },
+];
+
+/** Values of the tag `format`. */
+export const DATA_FORMATS = ['parquet', 'csv', 'json', 'text', 'arrow', 'imagefolder', 'audiofolder', 'webdataset'];
+
 export const LIBRARIES = ['gguf', 'safetensors', 'transformers', 'diffusers', 'sentence-transformers', 'onnx', 'pytorch', 'mlx'];
 
-const MULTI = new Set(['image-text-to-text', 'any-to-any', 'audio-text-to-text', 'video-text-to-text', 'visual-question-answering', 'document-question-answering']);
+const MULTI = new Set(['image-text-to-text', 'any-to-any', 'audio-text-to-text', 'video-text-to-text', 'visual-question-answering', 'document-question-answering', 'image-to-text']);
 const AUDIO = new Set(['text-to-speech', 'text-to-audio', 'automatic-speech-recognition', 'audio-classification', 'audio-to-audio', 'voice-activity-detection']);
-const TEXT = new Set(['text-generation', 'text2text-generation', 'feature-extraction', 'sentence-similarity', 'text-classification', 'token-classification', 'question-answering', 'fill-mask', 'summarization', 'translation', 'text-ranking', 'zero-shot-classification', 'table-question-answering']);
+const TEXT = new Set(['text-generation', 'text2text-generation', 'feature-extraction', 'sentence-similarity', 'text-classification', 'token-classification', 'question-answering', 'fill-mask', 'summarization', 'translation', 'text-ranking', 'zero-shot-classification', 'text-retrieval', 'multiple-choice']);
 
 function group(tag: string): Group {
   if (MULTI.has(tag)) return 'multi';
@@ -75,8 +90,16 @@ export function taskIcon(tag: string): Icon {
   }
 }
 
-/** Colored dot for the file format of a model. */
+/** Colored dot for the file format. */
 export const FORMAT_DOTS: Record<string, string> = {
+  parquet: 'bg-ok',
+  'optimized-parquet': 'bg-ok',
+  csv: 'bg-sun-strong',
+  json: 'bg-tag-text',
+  arrow: 'bg-sun',
+  imagefolder: 'bg-tag-vision',
+  audiofolder: 'bg-tag-audio',
+  webdataset: 'bg-tag-multi',
   gguf: 'bg-tag-multi',
   safetensors: 'bg-ok',
   onnx: 'bg-tag-text',

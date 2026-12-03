@@ -3,9 +3,10 @@
   import type { Job } from '../api/types';
   import { bytes, fraction, fullDate, percent, relative } from '../format';
   import { href } from '../state/router.svelte';
-  import { explain, S, stateText } from '../strings';
+  import { explain, repoLabel, S, stateText } from '../strings';
   import JobActions from './JobActions.svelte';
   import JobFiles from './JobFiles.svelte';
+  import KindTag from './KindTag.svelte';
   import ModelName from './ModelName.svelte';
   import Notice from './Notice.svelte';
   import RayDial from './RayDial.svelte';
@@ -20,13 +21,17 @@
   const id = $props.id();
 </script>
 
-<article id="job-{job.id}" tabindex="-1" class="card px-4 py-3" data-testid="job-{job.state}" aria-label={job.model_id}>
+{#snippet seeAccess()}
+  <a class="btn btn-sm" href={href.repo(job.kind, job.model_id, job.revision)}>{S.model.seeAccess}</a>
+{/snippet}
+
+<article id="job-{job.id}" tabindex="-1" class="card px-4 py-3" data-testid="job-{job.state}" aria-label={repoLabel(job.kind, job.model_id)}>
   <div class="flex flex-wrap items-center gap-x-4 gap-y-2.5">
     <div class="flex min-w-0 flex-1 basis-72 items-center gap-3.5">
       <RayDial size={38} {value} {tone} />
       <div class="min-w-0">
-        <h3 class="text-[0.95rem] leading-snug [overflow-wrap:anywhere]">
-          <a class="rounded hover:underline" href={href.model(job.model_id, job.revision)}><ModelName id={job.model_id} /></a>
+        <h3 class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[0.95rem] leading-snug [overflow-wrap:anywhere]">
+          <a class="min-w-0 rounded hover:underline" href={href.repo(job.kind, job.model_id, job.revision)}><ModelName id={job.model_id} /></a><KindTag kind={job.kind} class="min-h-5.5! text-xs!" />
         </h3>
         <p class="nums mt-0.5 flex flex-wrap gap-x-2 text-sm text-ink-2">
           <span data-testid="job-state" class="font-semibold {job.state === 'failed' ? 'text-danger' : wait ? 'text-sun-ink' : 'text-ink'}">{position && !wait ? S.downloads.position(position) : stateText(job)}</span>
@@ -45,7 +50,7 @@
   </div>
   {#if problem && job.error}
     <div class="mt-3">
-      <Notice tone="danger" title={problem.title}>
+      <Notice tone="danger" title={problem.title} actions={job.error.code === 'hf_forbidden' ? seeAccess : undefined}>
         <p>{problem.text}</p>
         <p class="mt-1 font-mono text-xs [overflow-wrap:anywhere]">{job.error.message}</p>
       </Notice>

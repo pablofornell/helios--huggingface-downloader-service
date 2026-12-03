@@ -8,19 +8,24 @@
   import EmptyState from '../lib/components/EmptyState.svelte';
   import ErrorState from '../lib/components/ErrorState.svelte';
   import FirstRun from '../lib/components/FirstRun.svelte';
+  import KindTag from '../lib/components/KindTag.svelte';
   import ModelName from '../lib/components/ModelName.svelte';
   import { bytes, fullDate, relative, shortCommit } from '../lib/format';
   import { byFolder, folderSize } from '../lib/library';
   import { live } from '../lib/state/live.svelte';
   import { href } from '../lib/state/router.svelte';
-  import { S } from '../lib/strings';
+  import { repoLabel, S } from '../lib/strings';
 
   let filter = $state('');
   const needle = $derived(filter.trim().toLowerCase());
-  const shown = $derived(live.done.filter((job) => job.model_id.toLowerCase().includes(needle)));
+  const shown = $derived(live.done.filter((job) => repoLabel(job.kind, job.model_id).toLowerCase().includes(needle)));
 
-  // Two downloads of one model write to the same folder, so they are one model on the disk.
+  // Two downloads of one model or dataset write to the same folder, so they count once.
   const folders = $derived(byFolder(live.done));
+  const counts = $derived({
+    model: folders.filter(([job]) => job!.kind === 'model').length,
+    dataset: folders.filter(([job]) => job!.kind === 'dataset').length,
+  });
   const total = $derived(folders.reduce((sum, jobs) => sum + folderSize(jobs, live.files), 0));
 
   // Only the file lists say which files two downloads share.
@@ -43,7 +48,7 @@
   <div class="flex flex-wrap items-end justify-between gap-3">
     <div>
       <h1 tabindex="-1" class="text-2xl font-semibold tracking-tight">{S.library.title}</h1>
-      {#if live.done.length}<p class="nums mt-0.5 text-ink-2">{S.library.intro(folders.length, bytes(total))}</p>{/if}
+      {#if live.done.length}<p class="nums mt-0.5 text-ink-2">{S.library.intro(counts, bytes(total))}</p>{/if}
     </div>
     {#if live.done.length > 3}
       <input type="search" class="input sm:w-72!" bind:value={filter} placeholder={S.library.filter} aria-label={S.library.filter} />
@@ -68,7 +73,7 @@
       {#each shown as job (job.id)}
         <li class="grid items-center gap-x-6 gap-y-2 px-4 py-3 lg:grid-cols-[minmax(0,1fr)_7rem_7rem_auto]">
           <div class="min-w-0">
-            <h2 class="text-[0.95rem] leading-snug [overflow-wrap:anywhere]"><a class="rounded hover:underline" href={href.model(job.model_id, job.revision)}><ModelName id={job.model_id} /></a></h2>
+            <h2 class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[0.95rem] leading-snug [overflow-wrap:anywhere]"><a class="min-w-0 rounded hover:underline" href={href.repo(job.kind, job.model_id, job.revision)}><ModelName id={job.model_id} /></a><KindTag kind={job.kind} class="min-h-5.5! text-xs!" /></h2>
             <p class="mt-0.5 flex items-start gap-1.5 text-ink-2">
               <FolderCheck size={15} class="mt-0.5 shrink-0 text-ok" aria-hidden="true" />
               <span class="sr-only">{S.library.location}: </span><span class="font-mono text-xs [overflow-wrap:anywhere]">{job.destination}</span>
@@ -79,8 +84,8 @@
           <p class="max-lg:flex max-lg:gap-3 lg:text-sm lg:text-ink-2"><span class="block font-mono text-xs leading-5" title="{job.revision}@{job.commit}"><span class="sr-only">{S.library.commit} </span>{shortCommit(job.commit)}</span><span class="block" title={fullDate(job.finished_at)}>{relative(job.finished_at)}</span></p>
           </div>
           <div class="flex items-center gap-1 max-lg:-ml-2.5">
-            <CopyButton text={job.destination} label={S.library.copyPathOf(job.model_id)} visible={S.common.copyOf(S.library.copyPath)} />
-            <button type="button" class="btn btn-ghost btn-icon btn-sm" disabled={live.busy.has(job.id)} aria-label={S.library.remove(job.model_id)} title={S.library.removeConfirm} onclick={() => removeFromLibrary(job)}><Trash2 size={16} aria-hidden="true" /></button>
+            <CopyButton text={job.destination} label={S.library.copyPathOf(repoLabel(job.kind, job.model_id))} visible={S.common.copyOf(S.library.copyPath)} />
+            <button type="button" class="btn btn-ghost btn-icon btn-sm" disabled={live.busy.has(job.id)} aria-label={S.library.remove(repoLabel(job.kind, job.model_id))} title={S.library.removeConfirm} onclick={() => removeFromLibrary(job)}><Trash2 size={16} aria-hidden="true" /></button>
           </div>
         </li>
       {/each}

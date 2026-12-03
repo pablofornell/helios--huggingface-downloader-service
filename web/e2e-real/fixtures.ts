@@ -87,10 +87,10 @@ export async function progress(page: Page, model: string): Promise<number> {
   return Number(await page.getByRole('progressbar', { name: `Progress of ${model}`, exact: true }).getAttribute('aria-valuenow'));
 }
 
-/** Every file of the model is on the disk with the same bytes. */
+/** Every file of the model or dataset is on the disk with the same bytes. */
 export async function expectSaved(server: Server, model: HubModel, paths = model.files.map((file) => file.path)): Promise<void> {
   for (const file of model.files) {
-    const saved = await server.read(`${model.id}/${file.path}`);
+    const saved = await server.read(`${model.folder}/${file.path}`);
     if (!paths.includes(file.path)) expect(saved, file.path).toBeNull();
     else expect(saved && (saved as Uint8Array & { equals(other: Uint8Array): boolean }).equals(file.data), file.path).toBe(true);
   }

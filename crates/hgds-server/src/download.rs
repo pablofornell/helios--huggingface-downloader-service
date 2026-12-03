@@ -21,11 +21,11 @@ use rustix::fs::{Advice, AtFlags, Mode, OFlags};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
-use crate::db::{FileRow, FileState, WaitReason};
+use crate::db::{FileRow, FileState, RepoKind, WaitReason};
 use crate::hub::{HubClient, HubError};
 use crate::storage::{
     Disk, DiskCtl, FILE_FLAGS, FsOp, IoContext, RootDir, Storage, StorageError, TEMP_DIR,
-    is_regular, lock, open_dir, split_path, stat_in,
+    is_regular, lock, open_dir, repo_dirs, split_path, stat_in,
 };
 
 const HASH_BUFFER: usize = 1024 * 1024;
@@ -68,6 +68,7 @@ pub(crate) struct FileJob {
     pub(crate) hub: HubClient,
     pub(crate) job_id: String,
     pub(crate) root: String,
+    pub(crate) kind: RepoKind,
     pub(crate) model_id: String,
     pub(crate) commit: String,
     pub(crate) file: FileRow,
@@ -179,7 +180,7 @@ pub(crate) fn start_check(
     ctl: &DiskCtl,
     root_path: &str,
     job_id: &str,
-    model_id: &str,
+    (kind, model_id): (RepoKind, &str),
     files: &[FileRow],
 ) -> Result<Vec<Found>, StorageError> {
     let root = storage.open_root(root_path)?;
@@ -189,7 +190,7 @@ pub(crate) fn start_check(
         ctl.check()?;
         let size = file_size(file);
         let (dirs, name) = split_path(&file.path);
-        let final_size = size_in(&root, model_id.split('/').chain(dirs), name)?;
+        let final_size = size_in(&root, repo_dirs(kind, model_id).chain(dirs), name)?;
         let (dirs, _) = split_path(&file.path);
         let part_size = size_in(&root, temp_dirs(job_id, dirs), &format!("{name}.part"))?;
         let f = match (final_size, part_size) {
@@ -257,6 +258,7 @@ struct PartFile {
     storage: Storage,
     job_id: String,
     root_path: String,
+    kind: RepoKind,
     model_id: String,
     file: FileRow,
     live: Arc<LiveFile>,
@@ -275,6 +277,11 @@ impl PartFile {
         format!("{}.part", split_path(&self.file.path).1)
     }
 
+    /// The folder where the finished file belongs, below the root.
+    fn final_dirs(&self) -> impl Iterator<Item = &str> {
+        repo_dirs(self.kind, &self.model_id).chain(split_path(&self.file.path).0)
+    }
+
     fn part(&mut self) -> Result<&mut Part, StorageError> {
         self.part
             .as_mut()
@@ -287,9 +294,9 @@ impl PartFile {
         root: &RootDir,
         ctl: &DiskCtl,
     ) -> Result<Option<String>, StorageError> {
-        let (dirs, name) = split_path(&self.file.path);
-        let Some(dir) = open_dir(&root.fd, self.model_id.split('/').chain(dirs), false)
-            .during("Cannot open the model folder")?
+        let (_, name) = split_path(&self.file.path);
+        let Some(dir) =
+            open_dir(&root.fd, self.final_dirs(), false).during("Cannot open the model folder")?
         else {
             return Ok(None);
         };
@@ -539,9 +546,8 @@ impl PartFile {
             .hook(FsOp::Rename, &self.file.path)
             .during("Cannot move the file into place")?;
         ctl.check()?;
-        let (dirs, final_name) = split_path(&self.file.path);
-        let final_dirs = self.model_id.split('/').chain(dirs);
-        let dir = open_dir(&part.root.fd, final_dirs, true)
+        let (_, final_name) = split_path(&self.file.path);
+        let dir = open_dir(&part.root.fd, self.final_dirs(), true)
             .during("Cannot create the model folder")?
             .ok_or_else(|| StorageError::Unavailable("The model folder is gone.".to_owned()))?;
         rustix::fs::renameat(&part.dir, &name, &dir, final_name)
@@ -578,7 +584,9 @@ impl From<HubError> for Fetch {
     fn from(e: HubError) -> Self {
         let message = e.to_string();
         match e {
-            HubError::Forbidden => Self::Fatal(FileError::failed("hf_forbidden", message)),
+            HubError::Forbidden | HubError::Refused => {
+                Self::Fatal(FileError::failed("hf_forbidden", message))
+            }
             HubError::NotFound => Self::Fatal(FileError::failed("hf_not_found", message)),
             HubError::RateLimited { retry_after_secs } => {
                 Self::RateLimited(Duration::from_secs(retry_after_secs))
@@ -612,7 +620,7 @@ async fn fetch(job: &FileJob, disk: &PartDisk, offset: u64) -> Result<(), Fetch>
     // A new resolve URL each time: the signed CDN URL behind it expires.
     let url = job
         .hub
-        .resolve_url(&job.model_id, &job.commit, &job.file.path)?;
+        .resolve_url(job.kind, &job.model_id, &job.commit, &job.file.path)?;
     let mut request = job
         .hub
         .download_request(&url)
@@ -737,6 +745,7 @@ pub(crate) async fn download_file(job: FileJob) -> Result<FileDone, FileError> {
             storage: job.storage.clone(),
             job_id: job.job_id.clone(),
             root_path: job.root.clone(),
+            kind: job.kind,
             model_id: job.model_id.clone(),
             file: job.file.clone(),
             live: Arc::clone(&job.live),

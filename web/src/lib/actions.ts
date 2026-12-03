@@ -6,7 +6,7 @@ import { confirm } from './state/confirm.svelte';
 import { live } from './state/live.svelte';
 import { session } from './state/session.svelte';
 import { toasts } from './state/toasts.svelte';
-import { explain, S } from './strings';
+import { explain, repoLabel, S } from './strings';
 
 export function showError(error: unknown): void {
   if (!(error instanceof ApiError)) throw error;
@@ -33,7 +33,7 @@ export async function cancelJob(job: Job): Promise<void> {
   const ok = await confirm.ask({
     title: S.downloads.cancelTitle,
     paragraphs: [
-      S.downloads.cancelText(job.model_id),
+      S.downloads.cancelText(repoLabel(job.kind, job.model_id)),
       ...(job.done_bytes > 0
         ? [S.downloads.cancelProgress(bytes(job.done_bytes), bytes(job.total_bytes))]
         : []),
@@ -52,7 +52,7 @@ export async function cancelJob(job: Job): Promise<void> {
 export async function removeJob(job: Job): Promise<void> {
   const ok = await confirm.ask({
     title: S.downloads.removeTitle,
-    paragraphs: [S.downloads.removeText(job.model_id)],
+    paragraphs: [S.downloads.removeText(repoLabel(job.kind, job.model_id))],
     confirmLabel: S.downloads.removeConfirm,
     danger: true,
   });

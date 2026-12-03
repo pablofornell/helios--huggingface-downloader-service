@@ -187,17 +187,20 @@ export function pickProjector(files: ModelFile[]): ModelFile | null {
 
 export interface Preset {
   id: string;
-  kind: 'all' | 'safetensors' | 'gguf';
+  /** `format` and `split` are for datasets: see `datasets.ts`. */
+  kind: 'all' | 'safetensors' | 'gguf' | 'format' | 'split';
   paths: Set<string>;
   size: number;
   quant?: QuantSet;
+  /** The format or part of a dataset. */
+  label?: string;
   /** The start choice. At most one preset has it. */
   recommended?: boolean;
 }
 
 const sumSize = (files: ModelFile[]): number => files.reduce((sum, file) => sum + file.size, 0);
 
-function preset(id: string, kind: Preset['kind'], files: ModelFile[], quant?: QuantSet): Preset {
+export function preset(id: string, kind: Preset['kind'], files: ModelFile[], quant?: QuantSet): Preset {
   return { id, kind, quant, paths: new Set(files.map((file) => file.path)), size: sumSize(files) };
 }
 
@@ -301,7 +304,7 @@ export function defaultPreset(presets: Preset[]): Preset | undefined {
   return presets.find((preset) => preset.recommended);
 }
 
-export function sameSelection(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+export function samePaths(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   if (a.size !== b.size) return false;
   for (const item of a) if (!b.has(item)) return false;
   return true;
@@ -328,7 +331,11 @@ export type TreeNode = TreeFile | TreeFolder;
 
 export type FileSort = 'name' | 'size';
 
-export function buildTree(files: ModelFile[], sort: FileSort, descending: boolean): TreeFolder {
+/** One collator for all: making one for every comparison is slow with thousands of files. */
+export const byPath = new Intl.Collator('en', { numeric: true });
+
+/** With `compact`, a folder that holds only one thing is one row with it: `date=2007-06-27/part-0.parquet`. */
+export function buildTree(files: ModelFile[], sort: FileSort, descending: boolean, compact = false): TreeFolder {
   const root: TreeFolder = { type: 'folder', name: '', path: '', size: 0, files: [], children: [] };
   const folders = new Map<string, TreeFolder>([['', root]]);
   for (const file of files) {
@@ -336,8 +343,9 @@ export function buildTree(files: ModelFile[], sort: FileSort, descending: boolea
     let current = root;
     root.files.push(file);
     root.size += file.size;
+    let path = '';
     for (let i = 0; i < parts.length - 1; i += 1) {
-      const path = parts.slice(0, i + 1).join('/');
+      path = i ? `${path}/${parts[i]}` : parts[i]!;
       let folder = folders.get(path);
       if (!folder) {
         folder = { type: 'folder', name: parts[i]!, path, size: 0, files: [], children: [] };
@@ -351,14 +359,35 @@ export function buildTree(files: ModelFile[], sort: FileSort, descending: boolea
     current.children.push({ type: 'file', name: parts.at(-1)!, path: file.path, size: file.size, file });
   }
   const direction = descending ? -1 : 1;
-  for (const folder of folders.values()) {
+  // The deepest folders first, so that a joined row takes finished children.
+  for (const folder of [...folders.values()].reverse()) {
+    if (compact) folder.children = folder.children.map(joinLonely);
     folder.children.sort((a, b) => {
       if (a.type !== b.type) return a.type === 'folder' ? -1 : 1;
-      const byName = a.name.localeCompare(b.name, 'en', { numeric: true });
+      const byName = byPath.compare(a.name, b.name);
       return direction * (sort === 'size' ? a.size - b.size || byName : byName);
     });
   }
   return root;
+}
+
+function joinLonely(node: TreeNode): TreeNode {
+  const [only, more] = node.type === 'folder' ? node.children : [];
+  return only && !more ? { ...only, name: `${node.name}/${only.name}` } : node;
+}
+
+/** How many files of each folder are chosen, in one pass. */
+export function countSelected(files: ModelFile[], selected: ReadonlySet<string>): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const { path } of files) {
+    if (!selected.has(path)) continue;
+    for (let at = path.indexOf('/'); at >= 0; at = path.indexOf('/', at + 1)) {
+      const folder = path.slice(0, at);
+      counts.set(folder, (counts.get(folder) ?? 0) + 1);
+    }
+    counts.set('', (counts.get('') ?? 0) + 1);
+  }
+  return counts;
 }
 
 export function visibleRows(

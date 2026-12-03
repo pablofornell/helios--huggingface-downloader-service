@@ -1,6 +1,7 @@
 // Dev-only backend. Choose a scenario with ?scenario=NAME; add &freeze=1 to stop the simulation.
-import type { Settings, Storage, StorageTest, WaitReason } from '../lib/api/types';
-import { ago, detail, makeJob, models, type MockJob } from './data';
+import type { Access, AccessProfile, RepoKind, Settings, Storage, StorageTest, WaitReason } from '../lib/api/types';
+import { formFor } from './access';
+import { ago, datasets, detail, makeJob, MANY_FILES, models, type MockJob } from './data';
 
 const TB = 1e12;
 
@@ -19,9 +20,52 @@ export function installMock(): void {
     download_path: is('first-run', 'local-fs') ? null : '/mnt/models',
     parallel_files: 3,
     hf_token_set: !is('gated', 'no-token', 'hf-forbidden'),
+    hf_token_source: is('gated', 'no-token', 'hf-forbidden') ? null : is('env-token') ? 'env' : 'ui',
+    hf_user: is('gated', 'no-token', 'hf-forbidden', 'env-token') ? null : 'ada-l',
     allowed_roots: ['/mnt', '/srv/nfs'],
     version: '0.1.0',
   };
+  if (is('old-server')) {
+    delete settings.hf_token_source;
+    delete settings.hf_user;
+  }
+  const empty = is('profile-empty', 'access-nothing');
+  let profile: AccessProfile = {
+    first_name: empty ? '' : 'Ada',
+    last_name: empty ? '' : 'Lovelace',
+    email: empty ? '' : 'ada@example.org',
+    date_of_birth: '',
+    country: empty ? '' : 'ES',
+    affiliation: empty ? '' : 'Analytical Engines',
+    job_title: '',
+    website: '',
+    intended_use: empty ? '' : 'Research on my own server, not for sale.',
+    accept_terms: is('access-ready', 'access-terms'),
+    custom: empty ? [] : [{ label: 'Phone', value: '+34 600 000 000' }],
+  };
+  /** What the Hub knows: the state of each model that was asked for. */
+  const asked = new Map<string, Access['status']>();
+  let formFails = is('access-changed');
+  let formVersion = 1;
+  let accessFails = is('access-fail');
+
+  const listOf = (kind: RepoKind) => (kind === 'dataset' ? datasets : models);
+  const keyOf = (kind: RepoKind, id: string) => (kind === 'dataset' ? `datasets/${id}` : id);
+
+  function access(kind: RepoKind, id: string): Access {
+    const model = listOf(kind).find((other) => other.id === id);
+    const gated = !model?.gated ? null : model.id.startsWith('meridian') ? 'manual' : 'auto';
+    const wanted = /^access-(open|granted|none|pending|rejected|unknown)$/.exec(scenario)?.[1] as Access['status'] | undefined;
+    return {
+      kind,
+      id,
+      gated,
+      status: !gated ? 'open' : !settings.hf_token_set ? 'no_token' : (asked.get(keyOf(kind, id)) ?? wanted ?? 'none'),
+      ...formFor(scenario, profile, formVersion),
+      page_url: `https://huggingface.co/${keyOf(kind, id)}`,
+    };
+  }
+
   const initialized = new Set(is('first-run', 'local-fs') ? [] : ['/mnt/models']);
 
   const storage: Storage = {
@@ -44,7 +88,7 @@ export function installMock(): void {
   if (is('stalled', 'waiting-stalled')) breakStorage('stalled', 'The last check took longer than 10 s.');
   if (is('full')) storage.free_bytes = 16e9;
 
-  const byId = (id: string) => models.find((model) => model.id === id)!;
+  const byId = (id: string, kind: RepoKind = 'model') => listOf(kind).find((model) => model.id === id)!;
   const filesOf = (id: string) => detail(byId(id), 'main').files;
   const safe = (id: string) => filesOf(id).filter((file) => !file.path.startsWith('original/'));
   let jobs: MockJob[] = [];
@@ -100,7 +144,22 @@ export function installMock(): void {
 
   if (is('empty', 'first-run', 'local-fs')) jobs = [];
   else if (is('library-only')) jobs = library();
-  else if (is('waiting-storage')) jobs = wait('storage_unavailable');
+  else if (is('datasets')) {
+    const ds = (id: string, patch: Partial<MockJob> & { progress?: number }) => makeJob(byId(id, 'dataset'), detail(byId(id, 'dataset'), 'main').files, patch);
+    const ticks = ds(MANY_FILES, { state: 'running', progress: 0.4, speed_bps: 94_300_000, created_at: ago(4), started_at: ago(3) });
+    for (const file of ticks.files.filter((other) => other.state === 'pending').slice(0, 3)) file.state = 'downloading';
+    jobs = [
+      ds('opticon/street-objects', { created_at: ago(2) }),
+      ticks,
+      ds('meridian-ai/solstice-prompts', { state: 'failed', progress: 0.1, created_at: ago(30), error: { code: 'hf_forbidden', message: 'Access to dataset meridian-ai/solstice-prompts is restricted.' } }),
+      ds('northwind/instruct-mix-2', { state: 'done', progress: 1, created_at: ago(80), finished_at: ago(70) }),
+      ds('quiz-mini', { state: 'done', progress: 1, created_at: ago(90), finished_at: ago(88) }),
+      ...library(),
+    ];
+  } else if (is('same-id')) {
+    const id = 'northwind/Aurora-30B-Instruct';
+    jobs = [running(), makeJob(byId(id, 'dataset'), detail(byId(id, 'dataset'), 'main').files, { state: 'done', progress: 1, created_at: ago(50), finished_at: ago(40) })];
+  } else if (is('waiting-storage')) jobs = wait('storage_unavailable');
   else if (is('waiting-stalled')) jobs = wait('storage_stalled');
   else if (is('waiting-hf')) jobs = wait('hf_rate_limited');
   else if (is('waiting-network')) jobs = wait('network_retry');
@@ -200,8 +259,10 @@ export function installMock(): void {
   }
 
   const broadcast = (name: string, data: unknown) => streams.forEach((stream) => stream.send(name, data));
-  const withoutFiles = ({ files: _, ...job }: MockJob) => job;
-  const changed = (job: MockJob) => broadcast('job', job);
+  /** Jobs of an old server have no kind. */
+  const wire = <T extends object>(job: T): T => (is('old-jobs') ? { ...job, kind: undefined } : job);
+  const withoutFiles = ({ files: _, ...job }: MockJob) => wire(job);
+  const changed = (job: MockJob) => broadcast('job', wire(job));
 
   /* ------------------------------------------------------- simulation */
 
@@ -220,9 +281,12 @@ export function installMock(): void {
     const speed = (94 + Math.sin(Date.now() / 3100) * 14 + Math.random() * 6) * 1e6 * boost;
     let budget = speed * STEP;
     for (const file of job.files) if (file.state === 'verifying') file.state = 'done';
+    let free = settings.parallel_files - job.files.filter((other) => other.state === 'downloading').length;
     for (const file of job.files) {
-      if (job.files.filter((other) => other.state === 'downloading').length >= settings.parallel_files) break;
-      if (file.state === 'pending') file.state = 'downloading';
+      if (free <= 0) break;
+      if (file.state !== 'pending') continue;
+      file.state = 'downloading';
+      free -= 1;
     }
     const open = job.files.filter((file) => file.state === 'downloading');
     for (const file of open) {
@@ -325,6 +389,7 @@ export function installMock(): void {
       return gone();
     }
 
+    const kind = (params.get('kind') ?? body.kind ?? 'model') as RepoKind;
     if (path === '/models') {
       if (is('hf-down')) return fail(502, 'hf_unavailable', 'error sending request for url (huggingface.co)');
       if (is('hf-limited')) return fail(503, 'hf_rate_limited', 'Too many requests.', { 'Retry-After': '30' });
@@ -332,11 +397,11 @@ export function installMock(): void {
       const task = params.get('task');
       const tag = params.get('library');
       const sort = params.get('sort') ?? 'trending';
-      let found = models.filter(
+      let found = listOf(kind).filter(
         (model) =>
           model.id.toLowerCase().includes(q) &&
-          (!task || model.pipeline_tag === task) &&
-          (!tag || model.library_name === tag || model.tags.includes(tag)),
+          (!task || model.pipeline_tag === task || (kind === 'dataset' && model.tags.includes(`task_categories:${task}`))) &&
+          (!tag || (kind === 'dataset' ? model.tags.includes(`format:${tag}`) : model.library_name === tag || model.tags.includes(tag))),
       );
       if (is('search-empty')) found = [];
       if (sort === 'downloads') found = [...found].sort((a, b) => b.downloads - a.downloads);
@@ -351,7 +416,7 @@ export function installMock(): void {
       if (is('hf-down')) return fail(502, 'hf_unavailable', 'timeout');
       if (is('hf-forbidden')) return fail(403, 'hf_forbidden', 'Access is restricted.');
       const revision = params.get('revision') ?? 'main';
-      const model = models.find((other) => other.id === params.get('id'));
+      const model = listOf(kind).find((other) => other.id === params.get('id'));
       if (!model || revision === 'nope') return fail(404, 'hf_not_found', 'Repository or revision not found.');
       const found = detail(model, revision);
       if (is('no-files')) Object.assign(found, { files: [], total_size: 0 });
@@ -372,15 +437,15 @@ export function installMock(): void {
     if (path === '/jobs' && method === 'POST') {
       if (!settings.download_path) return fail(409, 'not_initialized', 'No download path.');
       if (is('no-space')) return fail(507, 'insufficient_space', 'Not enough free space.');
-      const model = byId(body.model_id);
-      const open = jobs.some((job) => job.model_id === model.id && ['queued', 'running', 'paused', 'failed'].includes(job.state));
+      const model = byId(body.model_id, kind);
+      const open = jobs.some((job) => job.kind === kind && job.model_id === model.id && ['queued', 'running', 'paused', 'failed'].includes(job.state));
       if (open) return fail(409, 'duplicate_job', 'An unfinished job exists.');
       const all = detail(model, body.revision).files;
       const wanted = body.files ? all.filter((file) => body.files.includes(file.path)) : all;
       const job = makeJob(model, wanted, { revision: body.revision, commit: body.commit ?? detail(model, body.revision).commit, created_at: new Date().toISOString() });
       jobs.unshift(job);
       changed(job);
-      return json(job, 201);
+      return json(wire(job), 201);
     }
     const match = /^\/jobs\/([^/]+)(?:\/(\w+))?$/.exec(path);
     if (match) {
@@ -422,6 +487,49 @@ export function installMock(): void {
       }
       return json(settings);
     }
+    if (path === '/token' && method === 'PUT') {
+      const token = String(body.token ?? '');
+      if (is('hf-down')) return fail(502, 'hf_unavailable', 'error sending request for url (huggingface.co)');
+      if (!/^hf_\w{4,}$/.test(token) || token.includes('bad')) return fail(400, 'invalid_token', 'The Hub answered 401.');
+      Object.assign(settings, { hf_token_set: true, hf_token_source: 'ui', hf_user: 'grace-h' });
+      return json(settings);
+    }
+    if (path === '/token' && method === 'DELETE') {
+      if (is('token-remove-fail')) return fail(500, 'internal', 'Read-only file system (os error 30)');
+      const env = is('both-tokens');
+      Object.assign(settings, { hf_token_set: env, hf_token_source: env ? 'env' : null, hf_user: null });
+      return json(settings);
+    }
+    if (path === '/access-profile' && method === 'GET') {
+      return is('profile-fail') ? fail(500, 'internal', 'database is locked') : json(profile);
+    }
+    if (path === '/access-profile' && method === 'PUT') {
+      if (is('profile-refused')) return fail(400, 'invalid_request', 'The field email is not valid.');
+      profile = body;
+      return json(profile);
+    }
+    if (path === '/access' && method === 'GET') {
+      if (accessFails || networkDown) return fail(502, 'hf_unavailable', 'timeout');
+      return json(access(kind, params.get('id') ?? ''));
+    }
+    if (path === '/access' && method === 'POST') {
+      const form = access(kind, body.id);
+      if (is('access-refused')) return fail(403, 'hf_forbidden', 'This token cannot ask for access.');
+      if (formFails) {
+        formFails = false;
+        return fail(400, 'invalid_request', 'The answers do not fit the form.');
+      }
+      if (typeof body.form_id !== 'string') return fail(400, 'invalid_request', 'form_id is missing.');
+      if (body.form_id !== form.form_id) return fail(409, 'form_changed', 'The authors changed the form.');
+      const names = form.fields.map((field) => field.name);
+      const good = names.length === Object.keys(body.answers).length && names.every((name) => body.answers[name] === true || (typeof body.answers[name] === 'string' && body.answers[name].trim()));
+      if (!good) return fail(400, 'invalid_request', 'Answer all fields.');
+      const listed = form.fields.every((field) => field.type !== 'select' || field.options.some((option) => option.value === body.answers[field.name]));
+      if (!listed) return fail(400, 'invalid_request', 'That is not an option.');
+      asked.set(keyOf(kind, body.id), form.gated === 'auto' ? 'granted' : 'pending');
+      if (is('access-lost')) throw new TypeError('Failed to fetch');
+      return json(access(kind, body.id));
+    }
     if (path === '/storage' && method === 'GET') return json(storage);
     if (path === '/storage/test') return pathProblem(body.path) ?? json(testPath(body.path));
     if (path === '/storage/initialize') {
@@ -441,7 +549,8 @@ export function installMock(): void {
   const hanging = new Set<string>();
   /** Answers that are ready but still on their way. */
   const held = new Map<string, (() => void)[]>();
-  const SLOW = new Set(['/models', '/model', '/jobs', '/storage', '/settings']);
+  const lost = new Set<string>();
+  const SLOW = new Set(['/models', '/model', '/jobs', '/storage', '/settings', '/access', '/access-profile']);
   window.fetch = async (input, init) => {
     const target = new URL(input instanceof Request ? input.url : String(input), location.href);
     if (!target.pathname.startsWith('/api/')) return realFetch(input, init);
@@ -461,6 +570,7 @@ export function installMock(): void {
       body: init?.body ? JSON.parse(String(init.body)) : null,
     });
     const answer = route(init?.method ?? 'GET', path, target.searchParams, init?.body ? JSON.parse(String(init.body)) : {});
+    if (lost.delete(`${init?.method ?? 'GET'} ${path}`)) throw new TypeError('Failed to fetch');
     const waiting = held.get(`${init?.method ?? 'GET'} ${path}`);
     if (waiting) await new Promise<void>((resolve) => waiting.push(resolve));
     return answer;
@@ -499,6 +609,26 @@ export function installMock(): void {
       release(request: string) {
         held.get(request)?.forEach((arrive) => arrive());
         held.delete(request);
+      },
+      /** The server does the next one of these requests, but its answer never arrives. */
+      lose(request: string) {
+        lost.add(request);
+      },
+      /** The authors change the terms and questions. */
+      changeForm() {
+        formVersion += 1;
+      },
+      /** The next answers are not accepted. */
+      refuseForm() {
+        formFails = true;
+      },
+      /** Asking for the state of the access fails. */
+      failAccess(on: boolean) {
+        accessFails = on;
+      },
+      /** The authors decided. */
+      decide(id: string, status: Access['status']) {
+        asked.set(id, status);
       },
       /** How many answers are held back. */
       held: (request: string) => held.get(request)?.length ?? 0,

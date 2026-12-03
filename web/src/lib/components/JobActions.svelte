@@ -9,11 +9,11 @@
   import type { Job, JobAction } from '../api/types';
   import { jobFocus } from '../jobfocus';
   import { live } from '../state/live.svelte';
-  import { S } from '../strings';
+  import { repoLabel, S } from '../strings';
 
   let { job }: { job: Job } = $props();
   const A = S.downloads.actions;
-  const name = (action: string) => S.downloads.actionOn(action, job.model_id);
+  const name = (action: string) => S.downloads.actionOn(action, repoLabel(job.kind, job.model_id));
   const busy = $derived(live.busy.has(job.id));
   let box: HTMLElement | undefined;
 
@@ -42,7 +42,7 @@
   });
 </script>
 
-<div bind:this={box} class="flex flex-wrap gap-2" role="group" aria-label={S.downloads.actionsOf(job.model_id)} onfocusin={(event) => jobFocus.enter(job.id, event)} onfocusout={(event) => jobFocus.leave(event)}>
+<div bind:this={box} class="flex flex-wrap gap-2" role="group" aria-label={S.downloads.actionsOf(repoLabel(job.kind, job.model_id))} onfocusin={(event) => jobFocus.enter(job.id, event)} onfocusout={(event) => jobFocus.leave(event)}>
   {#if can.pause}
     <button type="button" class="btn btn-sm" aria-disabled={busy} data-action="pause" aria-label={name(A.pause)} onclick={() => act('pause')}><Pause size={15} aria-hidden="true" />{A.pause}</button>
   {/if}

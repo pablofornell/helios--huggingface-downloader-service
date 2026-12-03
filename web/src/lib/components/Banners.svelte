@@ -10,7 +10,7 @@
 </script>
 
 {#if live.connection === 'lost' || bad}
-  <div class={['page space-y-3 pt-4', (router.route.name === 'discover' || router.route.name === 'model') && 'pb-4']}>
+  <div class={['page space-y-3 pt-4', (router.route.name === 'discover' || router.route.name === 'repo') && 'pb-4']}>
     {#if live.connection === 'lost'}
       <Notice tone="danger" title={S.connection.lostTitle} live>
         <p>{S.connection.lostText}</p>

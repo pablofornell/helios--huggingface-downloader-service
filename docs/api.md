@@ -16,11 +16,11 @@ else `415 unsupported_media_type`. A foreign `Origin` (host:port differs from `H
 
 | Status | Codes |
 |---|---|
-| 400 | `invalid_request`, `invalid_path`, `path_not_allowed` |
+| 400 | `invalid_request`, `invalid_path`, `path_not_allowed`, `invalid_token` |
 | 401 | `unauthorized`, `invalid_password` |
 | 403 | `forbidden_origin`, `hf_forbidden` (gated/private; token or permission needed) |
 | 404 | `not_found`, `hf_not_found` |
-| 409 | `duplicate_job`, `invalid_state`, `not_initialized` |
+| 409 | `duplicate_job`, `invalid_state`, `not_initialized`, `form_changed` |
 | 415 | `unsupported_media_type` |
 | 429 | `rate_limited` (with `Retry-After`) |
 | 502 | `hf_unavailable` |
@@ -81,13 +81,22 @@ Optional `task` (Hub pipeline tag) and `library` (Hub tag, for example `gguf`, `
 `GET /api/settings` ->
 
 ```json
-{"download_path":"/mnt/models","parallel_files":3,"hf_token_set":true,"allowed_roots":["/mnt"],"version":"0.1.0"}
+{"download_path":"/mnt/models","parallel_files":3,"hf_token_set":true,"hf_token_source":"ui","hf_user":"name","allowed_roots":["/mnt"],"version":"0.1.0"}
 ```
 
 `download_path` is null until the first configuration.
 `PUT /api/settings` `{"download_path":"/mnt/models","parallel_files":3}` (both optional) -> same shape.
 `parallel_files` is 1 to 8, else 400 `invalid_request`. Everything is checked before anything is saved: one bad field changes nothing.
 The path must be absolute, below an allowed root, and initialized (else 409 `not_initialized`). It affects new jobs only.
+
+**Hugging Face token.**
+
+`hf_token_source` is `ui` | `env` | null. A token saved in the interface wins over `HF_TOKEN`. `hf_token_set` is true when there is a token from either source. `hf_user` is the account name that the Hub gave when the token was saved; null for an `env` token. No route returns the token.
+
+- `PUT /api/token` `{"token":"hf_..."}` -> 200 settings. The server checks the token with the Hub (`/api/whoami-v2`) first and saves nothing if that fails: refused by the Hub or malformed -> 400 `invalid_token`; Hub not reachable -> `hf_unavailable`. It applies at once, also to running jobs, without a restart.
+- `DELETE /api/token` -> 200 settings. Removes the saved token; `HF_TOKEN` is used again, if it is set.
+
+The saved token is in the file `hf_token` (mode 0600) in the data folder, never in the database or the log.
 
 `POST /api/storage/test` `{"path":"/mnt/models"}` -> 200
 
@@ -98,6 +107,39 @@ The path must be absolute, below an allowed root, and initialized (else 409 `not
 `filesystem` is a short name such as `nfs` (NFS 3 and 4 both), `cifs`, `ext4` or `tmpfs`. `filesystem`, `free_bytes`, `total_bytes` may be null. A failed write test gives `writable:false` with `message`.
 `POST /api/storage/initialize` `{"path":"/mnt/models"}` -> same shape, `initialized:true`. The folder must exist; it is never created.
 `GET /api/storage` -> `{"state":"ok|not_configured|not_initialized|unavailable|stalled","path":null,"free_bytes":null,"total_bytes":null,"reserve_bytes":5368709120,"message":null}`
+
+## Access to gated models
+
+`GET /api/access-profile` -> the answers that fill in access forms:
+
+```json
+{"first_name":"","last_name":"","email":"","date_of_birth":"","country":"","affiliation":"","job_title":"","website":"","intended_use":"","accept_terms":false,"custom":[{"label":"Phone","value":"1"}]}
+```
+
+`PUT /api/access-profile` (the full object) -> same shape. `date_of_birth` is empty or `YYYY-MM-DD`, `country` is empty or ISO 3166-1 alpha-2, a text is at most 500 characters, `custom` at most 50 entries with unique labels; else 400 `invalid_request`. `accept_terms` (default false) ticks in advance the checkboxes that only accept the terms, not others such as a newsletter. It never sends a form.
+
+`GET /api/access?id=org/name` ->
+
+```json
+{"id":"org/name","gated":"auto","status":"none","heading":null,"prompt":"markdown","description":null,"button":null,"fields":[{"name":"Country","type":"country","options":[],"value":"ES"}],"page_url":"https://huggingface.co/org/name","form_id":"hex"}
+```
+
+- `gated`: `auto` | `manual` | null (not gated). `status`: `open` (not gated) | `granted` | `none` (not asked yet) | `pending` | `rejected` | `no_token` | `unknown`.
+- `fields` comes from `extra_gated_fields` of the model card, in the order of the card. `type`: `text` | `date_picker` | `country` | `select` | `checkbox`. `ip_location` is left out: the Hub fills it. `options` is `[{"label":"Other","value":"other"}]`. `value` is the filled-in answer (string; boolean for a checkbox), `""` when nothing matches. `custom` labels (compared without case and punctuation) win over the built-in matches. A select is filled only with one of its options.
+
+`form_id` identifies the terms and fields that this answer shows.
+
+`POST /api/access` `{"id":"org/name","form_id":"hex","answers":{"Country":"ES"}}` -> 200 the new `GET /api/access`. `answers` must have exactly the names of `fields`, all non-empty, checkboxes true, else 400 `invalid_request`. `form_id` is required. If the author changed the terms or fields since the GET -> 409 `form_changed`, and nothing is sent: get and show the form again. No token -> 403 `hf_forbidden`. The Hub refuses -> `hf_forbidden`. The server sends this only for this request, never by itself. Answers are never logged.
+
+## Datasets
+
+A repository has a `kind`: `model` (default everywhere) or `dataset`. Any other value gives 400 `invalid_request`. An id is unique only together with its kind.
+
+- `GET /api/models`, `GET /api/model` and `GET /api/access` take an optional `kind`; `POST /api/jobs` and `POST /api/access` take an optional `"kind"`.
+- Each search item, the model detail, `Job`, `JobDetail` and the access answer have `"kind"`. Jobs from before this field are `model`.
+- For a dataset `pipeline_tag` and `library_name` are null. `task` filters by the tag `task_categories:<task>`, `library` by the tag `format:<library>` (for example `parquet`).
+- A dataset goes to `<root>/datasets/<owner>/<name>` (`destination`). A dataset without an owner goes to `<root>/datasets/<name>`. A model keeps `<root>/<id>`. A model id whose first part is `datasets` (any case) is refused with 400 `invalid_request`.
+- `duplicate_job` compares kind, id and folder. A dataset `page_url` is `https://huggingface.co/datasets/<id>`.
 
 ## Events
 

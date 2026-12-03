@@ -35,6 +35,7 @@ test('palette: open, move, choose, close', async ({ page }) => {
   await expect(input).toBeFocused();
   await expect(page.getByRole('option').first()).toHaveAttribute('aria-selected', 'true');
   await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
   await page.keyboard.press('Enter');
   await expect(page.getByRole('heading', { name: 'Downloads', level: 1 })).toBeFocused();
   await page.keyboard.press('Control+k');

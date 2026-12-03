@@ -11,16 +11,18 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, LOCATION, RANGE};
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::http::header::{
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE,
+};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream;
 use hgds_server::config::Secret;
-use hgds_server::db::{Db, DbHook, JobState};
+use hgds_server::db::{Db, DbHook, JobState, RepoKind};
 use hgds_server::hub::HubClient;
 use hgds_server::queue::{CreateJob, JobDetail, Queue};
 use hgds_server::storage::{FsHook, FsOp, Limits, MARKER, Storage};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
@@ -30,6 +32,8 @@ pub const TOKEN: &str = "hf_engine_token";
 pub const SIGNATURE: &str = "sig=TOP-SECRET-SIGNATURE";
 pub const COMMIT: &str = "1111111111111111111111111111111111111111";
 pub const MODEL: &str = "org/model";
+/// The id of a dataset. Datasets are in [`Net`] with `datasets/` before their id.
+pub const DATASET: &str = "org/data";
 
 /// How the CDN answers one request for a file.
 #[derive(Clone, Debug)]
@@ -86,6 +90,29 @@ struct NetState {
     hub_once: HashMap<String, VecDeque<Reply>>,
     hub_seen: Vec<Seen>,
     cdn_seen: Vec<Seen>,
+    /// User names of the tokens that the Hub knows, and how long it needs to say so.
+    users: HashMap<String, (String, Duration)>,
+    /// The Hub answers every `whoami-v2` request like this.
+    whoami: Option<(u16, String)>,
+    whoami_seen: usize,
+    gated: HashMap<String, GatedModel>,
+    /// Model, authorization and body of each request for access.
+    asked: Vec<(String, Option<String>, String)>,
+    /// Authorization of all other requests for gated models.
+    gated_seen: Vec<(Method, String, Option<String>)>,
+}
+
+/// A gated model at the Hub, for the access routes.
+#[derive(Clone, Default)]
+pub struct GatedModel {
+    /// The answer of `/api/models/{id}`, as text: the order of the keys counts.
+    pub info: String,
+    /// Status and headers of a HEAD request for a file.
+    pub file: (u16, Vec<(&'static str, String)>),
+    /// Status and `Location` of the answer to a well-formed `ask-access`.
+    pub ask: (u16, Option<String>),
+    /// What `file` becomes after a request for access that the Hub takes.
+    pub file_after: Option<(u16, Vec<(&'static str, String)>)>,
 }
 
 #[derive(Clone)]
@@ -125,6 +152,34 @@ impl Net {
         tokio::spawn(async move { axum::serve(hub, hub_app).await });
         tokio::spawn(async move { axum::serve(cdn, cdn_app).await });
         net
+    }
+
+    /// A token that the Hub knows.
+    pub fn set_user(&self, token: &str, user: &str, delay: Duration) {
+        let mut s = self.state.lock().unwrap();
+        s.users
+            .insert(format!("Bearer {token}"), (user.to_owned(), delay));
+    }
+
+    pub fn set_whoami(&self, reply: Option<(u16, &str)>) {
+        self.state.lock().unwrap().whoami = reply.map(|(s, b)| (s, b.to_owned()));
+    }
+
+    pub fn whoami_seen(&self) -> usize {
+        self.state.lock().unwrap().whoami_seen
+    }
+
+    pub fn set_gated(&self, id: &str, model: GatedModel) {
+        let mut s = self.state.lock().unwrap();
+        s.gated.insert(id.to_owned(), model);
+    }
+
+    pub fn asked(&self) -> Vec<(String, Option<String>, String)> {
+        self.state.lock().unwrap().asked.clone()
+    }
+
+    pub fn gated_seen(&self) -> Vec<(Method, String, Option<String>)> {
+        self.state.lock().unwrap().gated_seen.clone()
     }
 
     pub fn set_model(&self, id: &str, files: &[FakeFile]) {
@@ -224,14 +279,106 @@ pub fn blob_sha1(data: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
-async fn hub_handler(State(net): State<Net>, uri: Uri, headers: HeaderMap) -> Response {
+fn is_dataset(key: &&str) -> bool {
+    key.starts_with("datasets/")
+}
+
+fn decode(path: &str) -> String {
+    let text = percent_encoding::percent_decode_str(path);
+    text.decode_utf8().unwrap().into_owned()
+}
+
+/// Whether a request for access is JSON: an object of texts and ticks.
+fn is_form(headers: &HeaderMap, sent: &[u8]) -> bool {
+    let sent: Result<serde_json::Map<String, Value>, _> = serde_json::from_slice(sent);
+    header(headers, CONTENT_TYPE).as_deref() == Some("application/json")
+        && sent.is_ok_and(|s| s.values().all(|v| v.is_string() || v.is_boolean()))
+}
+
+/// The answers of the Hub about tokens and access; `None` for anything else.
+async fn access_handler(
+    net: &Net,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    sent: &Bytes,
+) -> Option<Response> {
+    let authorization = header(headers, AUTHORIZATION);
+    if path == "/api/whoami-v2" {
+        let (scripted, user) = {
+            let mut s = net.state.lock().unwrap();
+            s.whoami_seen += 1;
+            let user = authorization.and_then(|a| s.users.get(&a).cloned());
+            (s.whoami.clone(), user)
+        };
+        if let Some((status, text)) = scripted {
+            return Some((StatusCode::from_u16(status).unwrap(), text).into_response());
+        }
+        let Some((name, delay)) = user else {
+            return Some(StatusCode::UNAUTHORIZED.into_response());
+        };
+        tokio::time::sleep(delay).await;
+        return Some(
+            json!({"type": "user", "name": name})
+                .to_string()
+                .into_response(),
+        );
+    }
+    let mut s = net.state.lock().unwrap();
+    let reply = |(status, headers): &(u16, Vec<(&'static str, String)>)| {
+        let mut r = Response::builder().status(*status);
+        for (name, value) in headers {
+            r = r.header(*name, value);
+        }
+        r.body(Body::empty()).unwrap()
+    };
+    let api_key = path.strip_prefix("/api/models/");
+    let api_key = api_key.or_else(|| path.strip_prefix("/api/").filter(is_dataset));
+    let (id, response) = if let Some(id) = api_key {
+        let info = s.gated.get(id)?.info.clone();
+        let body = ([("content-type", "application/json")], info);
+        (id, body.into_response())
+    } else if let Some((id, _)) = path[1..].split_once("/resolve/") {
+        let file = s.gated.get(id)?.file.clone();
+        (id, reply(&file))
+    } else {
+        let id = path[1..].strip_suffix("/ask-access")?;
+        let model = s.gated.get_mut(id)?;
+        if !is_form(headers, sent) {
+            return Some(StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response());
+        }
+        let (status, location) = model.ask.clone();
+        if let Some(after) = model.file_after.clone().filter(|_| status < 400) {
+            model.file = after;
+        }
+        let sent = String::from_utf8(sent.to_vec()).unwrap();
+        s.asked.push((id.to_owned(), authorization, sent));
+        let location = location.map(|l| ("location", l));
+        return Some(reply(&(status, location.into_iter().collect())));
+    };
+    s.gated_seen
+        .push((method.clone(), id.to_owned(), authorization));
+    Some(response)
+}
+
+async fn hub_handler(
+    State(net): State<Net>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    sent: Bytes,
+) -> Response {
     let path = uri.path().to_owned();
-    if let Some(rest) = path.strip_prefix("/api/models/")
-        && let Some((id, revision)) = rest.split_once("/revision/")
-    {
+    if let Some(r) = access_handler(&net, &method, &path, &headers, &sent).await {
+        return r;
+    }
+    let rest = path.strip_prefix("/api/models/");
+    let rest = rest.or_else(|| path.strip_prefix("/api/").filter(is_dataset));
+    if let Some((key, revision)) = rest.and_then(|r| r.split_once("/revision/")) {
+        let id = key.strip_prefix("datasets/").unwrap_or(key);
         let mut state = net.state.lock().unwrap();
         state.info_seen.push(revision.to_owned());
-        let Some((commit, files)) = state.at(id, revision) else {
+        let Some((commit, files)) = state.at(key, revision) else {
             return StatusCode::NOT_FOUND.into_response();
         };
         let siblings: Vec<_> = files
@@ -255,12 +402,13 @@ async fn hub_handler(State(net): State<Net>, uri: Uri, headers: HeaderMap) -> Re
     let Some((id, rest)) = path[1..].split_once("/resolve/") else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let (revision, file) = rest.split_once('/').unwrap();
+    let (revision, raw_file) = rest.split_once('/').unwrap();
+    let file = &decode(raw_file);
     let mut state = net.state.lock().unwrap();
     let known = state.at(id, revision).is_some_and(|(c, _)| c == revision);
     assert!(known, "downloads must use a pinned commit, not {revision}");
     state.hub_seen.push(Seen {
-        path: file.to_owned(),
+        path: file.clone(),
         range: header(&headers, RANGE),
         authorization: header(&headers, AUTHORIZATION),
     });
@@ -272,7 +420,8 @@ async fn hub_handler(State(net): State<Net>, uri: Uri, headers: HeaderMap) -> Re
         Some(Reply::DeadCdn) => "127.0.0.1:1".to_owned(),
         _ => net.cdn.to_string(),
     };
-    let target = format!("http://{cdn}/blob/{revision}/{id}/{file}?{SIGNATURE}");
+    let id = id.replace('/', "~");
+    let target = format!("http://{cdn}/blob/{revision}/{id}/{raw_file}?{SIGNATURE}");
     (StatusCode::FOUND, [(LOCATION, target)]).into_response()
 }
 
@@ -326,10 +475,10 @@ fn body(pieces: Pieces) -> Body {
 
 async fn cdn_handler(State(net): State<Net>, uri: Uri, headers: HeaderMap) -> Response {
     let path = uri.path().strip_prefix("/blob/").unwrap().to_owned();
-    let mut segments = path.splitn(4, '/');
+    let mut segments = path.splitn(3, '/');
     let commit = segments.next().unwrap();
-    let id = format!("{}/{}", segments.next().unwrap(), segments.next().unwrap());
-    let file = segments.next().unwrap().to_owned();
+    let id = segments.next().unwrap().replace('~', "/");
+    let file = decode(segments.next().unwrap());
     let range = header(&headers, RANGE);
     let (data, reply) = {
         let mut state = net.state.lock().unwrap();
@@ -650,6 +799,10 @@ impl Engine {
         self.root().join(MODEL).join(file)
     }
 
+    pub fn dataset_path(&self, file: &str) -> PathBuf {
+        self.root().join("datasets").join(DATASET).join(file)
+    }
+
     pub fn temp_dir(&self, id: &str) -> PathBuf {
         self.root().join(".hgds").join(id)
     }
@@ -750,10 +903,18 @@ fn start_queue(
 
 pub fn request(model: &str, files: Option<&[&str]>) -> CreateJob {
     CreateJob {
+        kind: RepoKind::Model,
         model_id: model.to_owned(),
         revision: "main".to_owned(),
         commit: None,
         files: files.map(|l| l.iter().map(|s| (*s).to_owned()).collect()),
+    }
+}
+
+pub fn dataset(id: &str) -> CreateJob {
+    CreateJob {
+        kind: RepoKind::Dataset,
+        ..request(id, None)
     }
 }
 

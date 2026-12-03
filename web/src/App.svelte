@@ -13,7 +13,7 @@
   import { router } from './lib/state/router.svelte';
   import { session } from './lib/state/session.svelte';
   import { toasts } from './lib/state/toasts.svelte';
-  import { S } from './lib/strings';
+  import { repoLabel, S } from './lib/strings';
   import Discover from './pages/Discover.svelte';
   import Downloads from './pages/Downloads.svelte';
   import Library from './pages/Library.svelte';
@@ -47,8 +47,8 @@
   const pageName = $derived.by(() => {
     if (session.phase === 'signed_out') return S.login.pageTitle;
     switch (route.name) {
-      case 'model':
-        return route.id;
+      case 'repo':
+        return repoLabel(route.kind, route.id);
       case 'not_found':
         return S.notFound.title;
       default:
@@ -90,8 +90,8 @@
     <Banners />
     {#if route.name === 'discover'}
       <Discover />
-    {:else if route.name === 'model'}
-      <Model id={route.id} revision={route.params.get('revision') ?? 'main'} />
+    {:else if route.name === 'repo'}
+      {#key route.kind}<Model kind={route.kind} id={route.id} revision={route.params.get('revision') ?? 'main'} />{/key}
     {:else if route.name === 'downloads'}
       <Downloads />
     {:else if route.name === 'library'}

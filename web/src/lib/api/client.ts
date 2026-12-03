@@ -1,10 +1,14 @@
 import type {
+  Access,
+  AccessAnswers,
+  AccessProfile,
   ErrorCode,
   Job,
   JobAction,
   JobDetail,
   ModelDetail,
   ModelPage,
+  RepoKind,
   Settings,
   SortKey,
   Storage,
@@ -145,6 +149,7 @@ function query(params: Record<string, string | null | undefined>): string {
 }
 
 export interface ModelQuery {
+  kind?: RepoKind;
   q?: string;
   sort?: SortKey;
   task?: string;
@@ -152,20 +157,24 @@ export interface ModelQuery {
   cursor?: string | null;
 }
 
+/** `model` is what the server takes without a kind. */
+const other = (kind: RepoKind | undefined): RepoKind | undefined => (kind === 'model' ? undefined : kind);
+
 export const api = {
   login: (password: string) => request<void>('POST', '/login', { body: { password } }),
   logout: () => request<void>('POST', '/logout'),
 
   models: (params: ModelQuery, signal?: AbortSignal) =>
-    request<ModelPage>('GET', `/models${query({ ...params })}`, { signal, limit: LIMIT.hub }),
-  model: (id: string, revision: string | null, signal?: AbortSignal) =>
-    request<ModelDetail>('GET', `/model${query({ id, revision })}`, { signal, limit: LIMIT.hub }),
+    request<ModelPage>('GET', `/models${query({ ...params, kind: other(params.kind) })}`, { signal, limit: LIMIT.hub }),
+  /** A model or a dataset, with its files. */
+  model: (kind: RepoKind, id: string, revision: string | null, signal?: AbortSignal) =>
+    request<ModelDetail>('GET', `/model${query({ kind: other(kind), id, revision })}`, { signal, limit: LIMIT.hub }),
 
   jobs: () => request<{ jobs: Job[] }>('GET', '/jobs'),
   job: (id: string) => request<JobDetail>('GET', `/jobs/${encodeURIComponent(id)}`),
   /** `commit` is what the page showed. `revision` can be at another commit by now. */
-  createJob: (job: { model_id: string; revision: string; commit: string; files: string[] | null }) =>
-    request<JobDetail>('POST', '/jobs', { body: job, limit: LIMIT.hub }),
+  createJob: (job: { kind: RepoKind; model_id: string; revision: string; commit: string; files: string[] | null }) =>
+    request<JobDetail>('POST', '/jobs', { body: { ...job, kind: other(job.kind) }, limit: LIMIT.hub }),
   jobAction: (id: string, action: JobAction) =>
     request<Job>('POST', `/jobs/${encodeURIComponent(id)}/${action}`),
   deleteJob: (id: string) => request<void>('DELETE', `/jobs/${encodeURIComponent(id)}`),
@@ -173,6 +182,19 @@ export const api = {
   settings: () => request<Settings>('GET', '/settings'),
   saveSettings: (change: SettingsChange) =>
     request<Settings>('PUT', '/settings', { body: change, limit: LIMIT.storage }),
+  /** The server asks the Hub before it saves the token. */
+  saveToken: (token: string) => request<Settings>('PUT', '/token', { body: { token }, limit: LIMIT.hub }),
+  removeToken: () => request<Settings>('DELETE', '/token'),
+
+  accessProfile: (signal?: AbortSignal) => request<AccessProfile>('GET', '/access-profile', { signal }),
+  saveAccessProfile: (profile: AccessProfile) =>
+    request<AccessProfile>('PUT', '/access-profile', { body: profile }),
+  access: (kind: RepoKind, id: string, signal?: AbortSignal) =>
+    request<Access>('GET', `/access${query({ kind: other(kind), id })}`, { signal, limit: LIMIT.hub }),
+  /** Sends the form. This accepts terms in the name of the user: call it only for a click. */
+  /** `form` is the one that the user read. */
+  requestAccess: (kind: RepoKind, form: Pick<Access, 'id' | 'form_id'>, answers: AccessAnswers) =>
+    request<Access>('POST', '/access', { body: { kind: other(kind), id: form.id, form_id: form.form_id, answers }, limit: LIMIT.hub }),
 
   storage: () => request<Storage>('GET', '/storage'),
   testStorage: (path: string) => 

@@ -127,7 +127,7 @@ test('cancel deletes the unfinished files and keeps the finished ones', async ({
   await page.getByRole('button', { name: `Cancel ${MODEL}` }).click();
   const dialog = page.getByRole('alertdialog', { name: 'Cancel this download?' });
   await expect(dialog).toContainText('deletes the unfinished files');
-  await expect(dialog).toContainText('The 1 finished file stays in the model folder:');
+  await expect(dialog).toContainText('The 1 finished file stays in its folder:');
   await expect(dialog).toContainText(`${server.models}/${MODEL}`);
   await dialog.getByRole('button', { name: 'Cancel download' }).click();
   await expect(page.getByTestId('job-cancelled')).toBeVisible();

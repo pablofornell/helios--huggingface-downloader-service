@@ -118,7 +118,16 @@ async fn handle(State(hub): State<FakeHub>, uri: Uri, headers: HeaderMap) -> Res
     if path == "/api/models" {
         return search(&uri);
     }
-    if let Some(rest) = path.strip_prefix("/api/models/")
+    if path == "/api/datasets" {
+        // Like the real Hub.
+        let query = uri.query().unwrap_or("");
+        if query.contains("expand=pipeline_tag") || query.contains("expand=library_name") {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        return search(&uri);
+    }
+    let info = path.strip_prefix("/api/models/");
+    if let Some(rest) = info.or_else(|| path.strip_prefix("/api/datasets/"))
         && let Some((id, _revision)) = rest.split_once("/revision/")
     {
         return model(id).await;
@@ -240,9 +249,11 @@ pub async fn start_app_with(customize: impl FnOnce(&mut AppState)) -> TestApp {
     let hub = FakeHub::start().await;
     let data = tempfile::tempdir().unwrap();
     let hub_url = hub.url();
+    let data_dir = data.path().to_str().unwrap().to_owned();
     let config = Config::from_lookup(|k| match k {
         "HGDS_PASSWORD" => Some(PASSWORD.to_owned()),
         "HGDS_HF_BASE" => Some(hub_url.clone()),
+        "HGDS_DATA_DIR" => Some(data_dir.clone()),
         "HF_TOKEN" => Some(HF_TOKEN.to_owned()),
         _ => None,
     })

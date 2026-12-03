@@ -1,6 +1,7 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { gzipSync } from 'node:zlib';
 import { expect, test, type Page } from '@playwright/test';
+import { holds } from './helpers';
 
 // The real production build, with the real client, under the strict CSP.
 const DIST = 'node_modules/.cache/hgds-e2e-dist';
@@ -12,8 +13,14 @@ const job = {
 };
 const files = [{ path: 'a.safetensors', size: 1000, done_bytes: 400, state: 'downloading', error: null }];
 const storage = { state: 'ok', path: '/mnt/models', free_bytes: 5e11, total_bytes: 1e12, reserve_bytes: 5e9, message: null };
-const settings = { download_path: '/mnt/models', parallel_files: 3, hf_token_set: true, allowed_roots: ['/mnt'], version: '9.9.9' };
+const settings = { download_path: '/mnt/models', parallel_files: 3, hf_token_set: true, hf_token_source: 'env', hf_user: null, allowed_roots: ['/mnt'], version: '9.9.9' };
 const model = { id: 'org/name', author: 'org', downloads: 1, likes: 1, last_modified: null, pipeline_tag: null, library_name: null, tags: [], gated: false, private: false };
+const profile = { first_name: '', last_name: '', email: '', date_of_birth: '', country: '', affiliation: '', job_title: '', website: '', intended_use: '', accept_terms: false, custom: [] };
+const access = {
+  id: 'org/name', form_id: 'f0'.repeat(32), gated: 'auto', status: 'none', heading: null, description: null, button: null, page_url: 'https://huggingface.co/org/name',
+  prompt: '<img src="https://outside.example/x.png" onerror="alert(1)"><script>alert(1)</script>[Terms](https://outside.example/terms)',
+  fields: [{ name: 'Name', type: 'text', options: [], value: '' }, { name: 'I agree', type: 'checkbox', options: [], value: false }],
+};
 const detail = { ...model, commit: 'b'.repeat(40), revision: 'main', license: null, total_size: 1000, files: [{ path: 'a.safetensors', size: 1000, lfs: true }] };
 
 interface Seen {
@@ -49,6 +56,9 @@ async function backend(page: Page, options: { signedIn: boolean; stream?: string
       });
     }
     if (path === '/settings') return json(settings);
+    if (path === '/token') return json({ ...settings, hf_token_source: 'ui', hf_user: 'ada' });
+    if (path === '/access-profile') return json(request.method() === 'PUT' ? request.postDataJSON() : profile);
+    if (path === '/access') return json(request.method() === 'POST' ? { ...access, status: 'granted' } : access);
     if (path === '/storage') return json(storage);
     if (path === '/models') return json({ items: [model], next_cursor: null });
     if (path === '/model') return json(detail);
@@ -106,6 +116,43 @@ test('works under a strict CSP with no outside requests', async ({ page, context
   expect(JSON.parse(writes[1]!.body!)).toEqual({ model_id: 'org/name', revision: 'main', commit: 'b'.repeat(40), files: null });
   expect(JSON.parse(writes[2]!.body!)).toEqual({});
   expect(seen.some((item) => item.path === '/model?id=org%2Fname&revision=main')).toBe(true);
+});
+
+test('the token and the access form work under a strict CSP', async ({ page }) => {
+  const { problems, outside } = watch(page);
+  await page.addInitScript(() => localStorage.clear());
+  const seen = await backend(page, { signedIn: true });
+  await page.route('**/api/model?**', (route) => route.fulfill({ json: { ...detail, gated: true } }));
+  await page.goto('/#/settings');
+  await page.getByRole('button', { name: 'Use another token' }).click();
+  await page.getByLabel('New access token').fill('hf_secret_value');
+  await page.getByRole('button', { name: 'Save token' }).click();
+  await expect(page.getByText('Signed in as ada')).toBeVisible();
+  // The page with the field is still open.
+  expect(await holds(page, 'hf_secret_value')).toBe(false);
+  await page.getByLabel('First name').fill('Ada');
+  await page.getByRole('button', { name: 'Save answers' }).click();
+  await expect(page.getByTestId('announcer')).toContainText('Your answers are saved.');
+  await page.goto('/#/model/org/name');
+  await page.getByRole('button', { name: 'Request access' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Request access' });
+  await expect(dialog.getByRole('link', { name: 'Terms' })).toHaveAttribute('href', 'https://outside.example/terms');
+  await expect(dialog.locator('img, script')).toHaveCount(0);
+  await dialog.getByRole('textbox', { name: 'Name' }).fill('Ada');
+  await dialog.getByRole('checkbox').check();
+  await dialog.getByRole('button', { name: 'Accept and send request' }).click();
+  await expect(page.getByText('You have access to this model')).toBeVisible();
+
+  expect(problems).toEqual([]);
+  expect(outside).toEqual([]);
+  const writes = seen.filter((item) => item.method !== 'GET');
+  expect(writes.map((item) => [item.method, item.path, JSON.parse(item.body!)])).toEqual([
+    ['PUT', '/token', { token: 'hf_secret_value' }],
+    ['PUT', '/access-profile', { ...profile, first_name: 'Ada' }],
+    ['POST', '/access', { id: 'org/name', form_id: access.form_id, answers: { Name: 'Ada', 'I agree': true } }],
+  ]);
+  for (const item of writes) expect(item.type).toBe('application/json');
+  expect(await holds(page, 'hf_secret_value')).toBe(false);
 });
 
 test('fonts come from the server', async ({ page }) => {

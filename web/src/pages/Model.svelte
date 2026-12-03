@@ -7,14 +7,15 @@
   import Heart from '@lucide/svelte/icons/heart';
   import Lock from '@lucide/svelte/icons/lock';
   import { untrack } from 'svelte';
-  import { SvelteSet } from 'svelte/reactivity';
   import { ApiError, api } from '../lib/api/client';
-  import type { ModelDetail } from '../lib/api/types';
+  import type { AccessStatus, ModelDetail, RepoKind } from '../lib/api/types';
+  import AccessPanel from '../lib/components/AccessPanel.svelte';
   import CopyButton from '../lib/components/CopyButton.svelte';
   import ErrorState from '../lib/components/ErrorState.svelte';
   import FileTree from '../lib/components/FileTree.svelte';
   import FirstRun from '../lib/components/FirstRun.svelte';
   import FormatTag from '../lib/components/FormatTag.svelte';
+  import KindTag from '../lib/components/KindTag.svelte';
   import ModelName from '../lib/components/ModelName.svelte';
   import Notice from '../lib/components/Notice.svelte';
   import Presets from '../lib/components/Presets.svelte';
@@ -22,16 +23,18 @@
   import SpaceMeter from '../lib/components/SpaceMeter.svelte';
   import Spinner from '../lib/components/Spinner.svelte';
   import TaskTag from '../lib/components/TaskTag.svelte';
-  import { buildPresets, defaultPreset, quantSets, sameSelection, type Preset } from '../lib/files';
+  import { dataPresets, rowsOf, tagValues } from '../lib/datasets';
+  import { buildPresets, defaultPreset, quantSets, samePaths, type Preset } from '../lib/files';
   import { bytes, count, fullDate, percent, relative, shortCommit } from '../lib/format';
-  import { hubUrl } from '../lib/modelref';
+  import { folderOf, hubUrl, repoKey } from '../lib/modelref';
   import { live } from '../lib/state/live.svelte';
   import { href, router } from '../lib/state/router.svelte';
   import { session } from '../lib/state/session.svelte';
   import { toasts } from '../lib/state/toasts.svelte';
-  import { explain, S, stateText } from '../lib/strings';
+  import { explain, libraryName, repoLabel, S, stateText } from '../lib/strings';
 
-  let { id, revision }: { id: string; revision: string } = $props();
+  // The page of a model or a dataset. A new kind makes a new page.
+  let { kind, id, revision }: { kind: RepoKind; id: string; revision: string } = $props();
 
   let model = $state.raw<ModelDetail | null>(null);
   let error = $state.raw<ApiError | null>(null);
@@ -40,8 +43,9 @@
   let sendError = $state.raw<ApiError | null>(null);
   let revisionText = $state('');
   let abort: AbortController | null = null;
-  const selected = new SvelteSet<string>();
+  let selected = $state.raw<ReadonlySet<string>>(new Set());
   let barHeight = $state(0);
+  let access = $state<AccessStatus | null>(null);
 
   $effect(() => {
     toasts.lift = model?.files.length ? barHeight : 0;
@@ -57,10 +61,10 @@
     error = null;
     sendError = null;
     try {
-      const found = await api.model(forId, forRevision, mine.signal);
+      const found = await api.model(kind, forId, forRevision, mine.signal);
       if (mine !== abort) return;
       model = found;
-      pick(defaultPreset(buildPresets(found.files)));
+      pick(defaultPreset(presets));
     } catch (cause) {
       if (mine !== abort || !(cause instanceof ApiError)) return;
       error = cause;
@@ -76,16 +80,16 @@
     return () => abort?.abort();
   });
 
-  const presets = $derived(model ? buildPresets(model.files) : []);
+  const presets = $derived(!model ? [] : kind === 'dataset' ? dataPresets(model.files) : buildPresets(model.files));
   const noStart = $derived(presets.length > 0 && !defaultPreset(presets) && selected.size === 0);
   const helpers = $derived(Boolean(model && presets.some((preset) => preset.quant) && quantSets(model.files).some((set) => set.helper && !presets.some((preset) => preset.quant?.key === set.key))));
-  const current = $derived(presets.find((preset) => sameSelection(preset.paths, selected))?.id ?? null);
+  const current = $derived(presets.find((preset) => samePaths(preset.paths, selected))?.id ?? null);
   const size = $derived(
     model ? model.files.reduce((sum, file) => sum + (selected.has(file.path) ? file.size : 0), 0) : 0,
   );
   // The Hub redirects old names. Jobs and folders use the name that it answers with.
   const realId = $derived(model?.id ?? id);
-  const mine = $derived(live.byModel.get(realId));
+  const mine = $derived(live.byRepo.get(repoKey(kind, realId)));
   const active = $derived(mine?.active && mine.active.state !== 'failed' ? mine.active : null);
   const owned = $derived(mine?.done ?? null);
   const storage = $derived(live.storage);
@@ -93,25 +97,30 @@
   const over = $derived(live.available != null && size > live.available ? size - live.available : 0);
   // The storage comes with the live events, so it also follows a change in another tab.
   const folder = $derived(storage ? storage.path : (session.settings?.download_path ?? null));
-  const destination = $derived(folder ? `${folder.replace(/\/$/, '')}/${realId}` : null);
+  /** The next step is at the top of the page, not in the bar. */
+  const locked = $derived(Boolean(model?.gated) && (access === 'none' || access === 'no_token'));
+  const destination = $derived(folder ? `${folder.replace(/\/$/, '')}/${folderOf(kind, realId)}` : null);
   /** The unfinished job that a new one would clash with. The server refuses the new one. */
   const blocking = $derived(
-    live.jobs.find((job) => job.destination === destination && job.state !== 'done' && job.state !== 'cancelled') ?? null,
+    live.jobs.find((job) => job.kind === kind && job.model_id === realId && job.destination === destination && job.state !== 'done' && job.state !== 'cancelled') ?? null,
   );
   const failedBefore = $derived(blocking?.state === 'failed' ? blocking : null);
   const formats = $derived(
-    model ? ['gguf', 'safetensors', 'onnx', 'mlx', 'pytorch'].filter((tag) => model!.tags.includes(tag) || model!.library_name === tag) : [],
+    !model ? [] : kind === 'dataset' ? tagValues(model.tags, 'format') : ['gguf', 'safetensors', 'onnx', 'mlx', 'pytorch'].filter((tag) => model!.tags.includes(tag) || model!.library_name === tag),
   );
 
+  const tasks = $derived(!model ? [] : kind === 'dataset' ? tagValues(model.tags, 'task_categories') : model.pipeline_tag ? [model.pipeline_tag] : []);
+  const rows = $derived(model && kind === 'dataset' ? rowsOf(model.tags) : null);
+  const other = $derived<RepoKind>(kind === 'model' ? 'dataset' : 'model');
+
   function pick(preset: Preset | undefined) {
-    selected.clear();
-    for (const path of preset?.paths ?? []) selected.add(path);
+    selected = preset?.paths ?? new Set();
     sendError = null;
   }
 
   function applyRevision(event: SubmitEvent) {
     event.preventDefault();
-    router.go(href.model(id, revisionText.trim() || 'main'));
+    router.go(href.repo(kind, id, revisionText.trim() || 'main'));
   }
 
   async function download() {
@@ -121,6 +130,7 @@
     try {
       const all = selected.size === model.files.length;
       const job = await api.createJob({
+        kind,
         model_id: model.id,
         revision: model.revision,
         commit: model.commit,
@@ -129,7 +139,7 @@
       live.add(job);
       toasts.show({
         kind: 'ok',
-        title: S.model.added(model.id),
+        title: S.model.added(repoLabel(kind, model.id)),
         action: { label: S.model.viewDownloads, href: href.downloads() },
       });
     } catch (cause) {
@@ -147,8 +157,8 @@
 
 <div class="border-b border-line bg-sunk">
   <div class="page pt-5 pb-6">
-    <a class="inline-flex items-center gap-1 rounded text-sm text-ink-2 hover:text-ink" href={href.discover()}>
-      <ChevronRight size={15} class="rotate-180" aria-hidden="true" />{S.model.back}
+    <a class="inline-flex items-center gap-1 rounded text-sm text-ink-2 hover:text-ink" href={href.discover({ kind })}>
+      <ChevronRight size={15} class="rotate-180" aria-hidden="true" />{S.model.back[kind]}
     </a>
     <div class="mt-3 flex items-start gap-x-2">
       <h1 tabindex="-1" class="min-w-0 text-xl leading-snug [overflow-wrap:anywhere] sm:text-2xl"><ModelName id={realId} /></h1>
@@ -156,7 +166,8 @@
     </div>
     {#if model}
       <div class="mt-3 flex flex-wrap items-center gap-2">
-        {#if model.pipeline_tag}<TaskTag tag={model.pipeline_tag} />{/if}
+        <KindTag {kind} />
+        {#each tasks.slice(0, 3) as tag (tag)}<TaskTag {tag} />{/each}
         {#each formats as tag (tag)}<FormatTag {tag} />{/each}
         {#if model.library_name && !formats.includes(model.library_name)}<FormatTag tag={model.library_name} />{/if}
         {#if model.license}<span class="chip"><span class="text-ink-3">{S.model.license}:</span><span class="truncate">{model.license}</span></span>{/if}
@@ -181,12 +192,14 @@
     <div class="card">
       <ErrorState
         {error}
-        title={error.code === 'hf_not_found' ? S.model.notFoundTitle : error.code === 'hf_forbidden' ? S.model.forbiddenTitle : undefined}
-        text={error.code === 'hf_not_found' ? S.model.notFoundText : error.code === 'hf_forbidden' ? S.model.forbiddenText : undefined}
+        title={error.code === 'hf_not_found' ? S.model.notFoundTitle(kind) : error.code === 'hf_forbidden' ? S.model.forbiddenTitle : undefined}
+        text={error.code === 'hf_not_found' ? S.model.notFoundText(kind) : error.code === 'hf_forbidden' ? S.model.forbiddenText(kind) : undefined}
         onretry={() => load(id, revision)}
       >
-        {#if revision !== 'main'}<a class="btn" href={href.model(id)}>{S.model.resetRevision}</a>{/if}
-        <a class="btn" href={hubUrl(id)} target="_blank" rel="noopener noreferrer" aria-label={S.common.opensHub}>{S.common.hub}<ExternalLink size={15} aria-hidden="true" /></a>
+        {#if error.code === 'hf_forbidden' && session.settings?.hf_token_set === false}<a class="btn" href={href.settings('token')}>{S.access.addToken}</a>{/if}
+        {#if revision !== 'main'}<a class="btn" href={href.repo(kind, id)}>{S.model.resetRevision}</a>{/if}
+        {#if (error.code === 'hf_not_found' || error.code === 'hf_forbidden') && revision === 'main'}<a class="btn" href={href.repo(other, id)}>{S.model.otherKind(other)}</a>{/if}
+        <a class="btn" href={hubUrl(kind, id)} target="_blank" rel="noopener noreferrer" aria-label={S.common.opensHub}>{S.common.hub}<ExternalLink size={15} aria-hidden="true" /></a>
       </ErrorState>
     </div>
   {:else if !model}
@@ -199,30 +212,23 @@
       <div class="min-w-0 space-y-6">
         <FirstRun />
         {#if model.gated}
-          {@const token = session.settings?.hf_token_set ?? true}
-          <Notice tone={token ? 'info' : 'warn'} title={S.model.gatedTitle}>
-            <p>{token ? S.model.gatedWithToken : S.model.gatedNoToken}</p>
-            {#snippet actions()}
-              <a class="btn btn-sm" href={hubUrl(realId)} target="_blank" rel="noopener noreferrer" aria-label={S.common.opensHub}>{S.common.hub}<ExternalLink size={14} aria-hidden="true" /></a>
-              {#if !token}<a class="btn btn-sm" href={href.settings()}>{S.model.tokenHelp}</a>{/if}
-            {/snippet}
-          </Notice>
+          {#key realId}<AccessPanel {kind} id={realId} bind:status={access} />{/key}
         {/if}
         {#if active}
           <a href={href.downloads(active.id)} class="card flex items-center gap-3.5 px-4 py-3 hover:bg-raised">
             <RayDial size={36} value={active.done_bytes / Math.max(1, active.total_bytes)} tone={active.state === 'paused' ? 'muted' : 'sun'} />
-            <span class="min-w-0 flex-1"><span class="block font-semibold">{S.model.alreadyActive}</span><span class="nums block text-sm text-ink-2">{S.model.alreadyActiveText(stateText(active), percent(active.done_bytes, active.total_bytes))}</span></span>
+            <span class="min-w-0 flex-1"><span class="block font-semibold">{S.model.alreadyActive(kind)}</span><span class="nums block text-sm text-ink-2">{S.model.alreadyActiveText(stateText(active), percent(active.done_bytes, active.total_bytes))}</span></span>
             <ChevronRight size={18} class="text-ink-3" aria-hidden="true" />
           </a>
         {:else if failedBefore}
-          <Notice tone="danger" title={S.model.lastFailed}>
+          <Notice tone="danger" title={S.model.lastFailed(kind)}>
             <p>{S.model.lastFailedText}</p>
             {#snippet actions()}<a class="btn btn-sm" href={href.downloads(failedBefore.id)}>{S.model.viewJob}</a>{/snippet}
           </Notice>
         {:else if owned}
           <a href={href.library()} class="card flex items-center gap-3.5 px-4 py-3 hover:bg-raised">
             <CircleCheck size={26} class="shrink-0 text-ok" aria-hidden="true" />
-            <span class="min-w-0 flex-1"><span class="block font-semibold">{S.model.inLibrary}</span><span class="block text-sm text-ink-2">{owned.commit === model.commit ? S.model.inLibrarySame : S.model.inLibraryOther(shortCommit(owned.commit))}</span></span>
+            <span class="min-w-0 flex-1"><span class="block font-semibold">{S.model.inLibrary(kind)}</span><span class="block text-sm text-ink-2">{owned.commit === model.commit ? S.model.inLibrarySame : S.model.inLibraryOther(shortCommit(owned.commit))}</span></span>
             <ChevronRight size={18} class="text-ink-3" aria-hidden="true" />
           </a>
         {/if}
@@ -246,7 +252,7 @@
             <h2 id="files-title" class="text-lg font-semibold">{S.model.filesTitle}</h2>
             <p class="nums text-sm text-ink-2">{S.model.selected(selected.size, model.files.length)}{#if current === null && selected.size} · {S.model.presetCustom}{/if}</p>
           </div>
-          {#key `${model.id} ${model.commit}`}<FileTree files={model.files} {selected} />{/key}
+          {#key `${model.id} ${model.commit}`}<FileTree files={model.files} {kind} {selected} onselect={(next) => (selected = next)} />{/key}
         </section>
       </div>
 
@@ -258,13 +264,15 @@
           </dl>
           <dl class="divide-y divide-line">
             {@render fact(S.model.size, bytes(model.total_size))}
+            {#if rows}{@render fact(S.model.rows, rows)}{/if}
+            {#if kind === 'dataset' && formats.length}{@render fact(S.model.formats, [...new Set(formats.map(libraryName))].join(', '))}{/if}
             {@render fact(S.model.license, model.license ?? S.model.noLicense)}
             <div class="flex items-baseline justify-between gap-4 py-2"><dt class="text-ink-2">{S.model.updated}</dt><dd class="font-semibold" title={fullDate(model.last_modified)}>{relative(model.last_modified)}</dd></div>
             <div class="flex items-center justify-between gap-2 py-1"><dt class="text-ink-2">{S.model.commit}</dt><dd class="flex items-center"><span class="font-mono text-xs font-medium">{shortCommit(model.commit)}</span><CopyButton text={model.commit} label={S.common.copyOf(S.model.copyCommit)} class="-mr-2" /></dd></div>
           </dl>
           <p class="py-3 text-ink-2">{S.model.commitNote}</p>
         </div>
-        <a class="btn w-full" href={hubUrl(realId, revision)} target="_blank" rel="noopener noreferrer">{S.common.openHub}<ExternalLink size={15} aria-hidden="true" /><span class="sr-only">{S.common.newTab}</span></a>
+        <a class="btn w-full" href={hubUrl(kind, realId, revision)} target="_blank" rel="noopener noreferrer">{S.common.openHub}<ExternalLink size={15} aria-hidden="true" /><span class="sr-only">{S.common.newTab}</span></a>
       </aside>
     </div>
   {/if}
@@ -278,7 +286,7 @@
         <p role="alert" class="mb-2 text-sm text-danger">
           <span class="font-semibold">{known.title}.</span>
           {#if sendError.code === 'duplicate_job'}
-            {failedBefore ? S.model.duplicateFailed : S.model.duplicate}
+            {failedBefore ? S.model.duplicateFailed(kind) : S.model.duplicate}
             <a class="link whitespace-nowrap" href={href.downloads(blocking?.id)}>{blocking ? S.model.viewJob : S.model.viewDownloads}</a>
           {:else}
             {sendError.code === 'invalid_request' ? sendError.message : known.text}
@@ -305,7 +313,7 @@
         {#if needsSetup}
           <a class="btn btn-primary btn-lg" href={href.settings()}>{S.model.setUpFirst}</a>
         {:else}
-          <button type="button" class="btn btn-lg {over ? '' : 'btn-primary'}" disabled={sending || selected.size === 0 || loading} onclick={download}>
+          <button type="button" class="btn btn-lg {over || locked ? '' : 'btn-primary'}" disabled={sending || selected.size === 0 || loading} onclick={download}>
             {#if sending}<Spinner />{S.model.starting}{:else}<Download size={19} aria-hidden="true" />{over ? S.model.downloadAnyway : S.model.download}{/if}
           </button>
         {/if}

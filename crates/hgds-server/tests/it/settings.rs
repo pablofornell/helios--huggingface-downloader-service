@@ -49,6 +49,8 @@ async fn read_the_settings() {
             "allowed_roots",
             "download_path",
             "hf_token_set",
+            "hf_token_source",
+            "hf_user",
             "parallel_files",
             "version"
         ])
@@ -56,6 +58,8 @@ async fn read_the_settings() {
     assert_eq!(body["download_path"], Value::Null);
     assert_eq!(body["parallel_files"], 3);
     assert_eq!(body["hf_token_set"], true);
+    assert_eq!(body["hf_token_source"], "env");
+    assert_eq!(body["hf_user"], Value::Null);
     assert_eq!(
         body["allowed_roots"],
         json!([api.dir.path().to_str().unwrap()])
@@ -69,7 +73,9 @@ async fn read_the_settings() {
         ..Options::default()
     })
     .await;
-    assert_eq!(settings(&api).await["hf_token_set"], false);
+    let body = settings(&api).await;
+    assert_eq!(body["hf_token_set"], false);
+    assert_eq!(body["hf_token_source"], Value::Null);
 }
 
 #[tokio::test]

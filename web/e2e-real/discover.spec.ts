@@ -45,8 +45,8 @@ test('a pasted link opens the model at its revision', async ({ page, hgds }) => 
   await expect(page.getByRole('complementary', { name: 'Details' })).toContainText('bbbbbbb');
 
   await page.goto(`${server.url}/#/`);
-  await page.getByLabel(box).fill('https://huggingface.co/datasets/acme/data');
-  await expect(page.getByText('That is a dataset link.')).toBeVisible();
+  await page.getByLabel(box).fill('https://huggingface.co/spaces/acme/demo');
+  await expect(page.getByText('That is a Space, which is not supported.')).toBeVisible();
   await page.getByLabel(box).fill('acme/not-there');
   await page.keyboard.press('Enter');
   await expect(page.getByRole('heading', { name: 'Hugging Face refused access' })).toBeVisible();
@@ -116,7 +116,7 @@ test('a gated model without a token', async ({ page, hgds }) => {
   await hgds.ready();
   hub.add('acme/gated', { 'model.safetensors': 2000 }, { gated: 'auto' });
   await signIn(page, server, '#/model/acme/gated');
-  await expect(page.getByText('No Hugging Face token is set on the server')).toBeVisible();
+  await expect(page.getByTestId('access')).toHaveAttribute('data-status', 'no_token');
   await page.getByRole('button', { name: 'Download', exact: true }).click();
   await page.goto(`${server.url}/#/downloads`);
   await expect(page.getByTestId('job-failed')).toContainText('Hugging Face refused access');

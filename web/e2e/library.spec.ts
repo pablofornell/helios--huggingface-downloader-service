@@ -11,14 +11,14 @@ test('lists, filters and copies the path', async ({ page, context }) => {
   await expect(page.getByTestId('announcer')).toHaveText('Copied');
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('/mnt/models/openvoice/whisper-grande-v3');
   await page.getByLabel('Filter by name').fill('zzz');
-  await expect(page.getByText('No model matches this filter.')).toBeVisible();
+  await expect(page.getByText('Nothing matches this filter.')).toBeVisible();
 });
 
 test('remove says that the files stay', async ({ page }) => {
   await open(page, '#/library');
   await page.getByRole('button', { name: 'Remove fjord/rerank-fjord-m from history' }).click();
   const dialog = page.getByRole('alertdialog');
-  await expect(dialog).toContainText('The model files stay on the server');
+  await expect(dialog).toContainText('The files stay on the server');
   await expect(dialog).toContainText('/mnt/models/fjord/rerank-fjord-m');
   await dialog.getByRole('button', { name: 'Remove from history' }).click();
   await expect(page.getByTestId('library').getByRole('listitem')).toHaveCount(4);

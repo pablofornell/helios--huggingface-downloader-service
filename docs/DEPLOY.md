@@ -59,8 +59,10 @@ To use HGDS from other computers, set `HGDS_BIND=0.0.0.0:8750` in `/etc/hgds/hgd
 - **`.hgds`**: this folder holds unfinished downloads. Do not delete it while a download is unfinished.
 - **Folders that do not work**: anything in `/home`, `/root`, `/tmp`, `/var/tmp`, `/run/user`, `/usr`, `/etc` or `/boot`.
 - **Allowed folders**: to use another folder later, add it to `HGDS_ALLOWED_ROOTS` (separate with `:`) and restart.
-- **Database**: it is in `/var/lib/hgds`. Keep it on the local disk, never on NFS.
-- **Private or gated models**: add `HF_TOKEN=...` to `/etc/hgds/hgds.env` and restart.
+- **Database**: it is in `/var/lib/hgds`. Keep it on the local disk, never on NFS. It has your saved answers for access forms, so only the service user (and root) can read the folder.
+- **Private or gated models and datasets**: save a Hugging Face token in the web interface (Settings); no restart is needed. Or add `HF_TOKEN=...` to `/etc/hgds/hgds.env` and restart. The saved token wins.
+- **Datasets**: they go to the folder `datasets` inside the download folder.
+- **Saved token**: it is in `/var/lib/hgds/hf_token`, readable by the service user only. To remove it, use the web interface. If you delete the file by hand, restart.
 - **Password**: use only letters and digits.
 - **Restart**: everyone must log in again. Downloads continue where they stopped.
 - **Storage lost**: downloads wait, and can take about 15 seconds to notice that it is back.
@@ -75,7 +77,7 @@ sudo systemctl restart hgds      # Restart after a settings change
 curl http://127.0.0.1:8750/api/health
 ```
 
-**Update:** get the new code, build again, and run the same install command. Your settings stay.
+**Update:** get the new code, build again, and run the same install command. Your settings and downloads stay. An older version cannot open the database after an update.
 
 ## If something fails
 
@@ -87,7 +89,7 @@ curl http://127.0.0.1:8750/api/health
 | Downloads wait for storage | Check the mount with `findmnt`, then look for `.hgds-root`. |
 | Other computers cannot connect | Check `HGDS_BIND` and the firewall (port 8750). |
 | Login or buttons give "forbidden" behind a proxy | The proxy must keep the `Host` header, including the port. |
-| A model is refused | Add `HF_TOKEN` and accept the model's terms on Hugging Face. |
+| A model or dataset is refused | Save a token in the settings and ask for access on its page. |
 
 ## Not tested yet
 

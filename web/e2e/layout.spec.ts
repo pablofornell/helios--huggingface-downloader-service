@@ -11,8 +11,19 @@ const screens: [string, string][] = [
   [AURORA, 'default'],
   [ORION, 'full'],
   [LONG, 'gated'],
+  ['#/model/meridian-ai/Solstice-70B', 'gated'],
+  ['#/model/meridian-ai/Solstice-70B', 'access-fail'],
+  ['#/settings', 'no-token'],
   ['#/model/lumen-labs/lumen-diffusion-xl', 'empty'],
   ['#/model/a/b', 'default'],
+  ['#/?kind=dataset', 'datasets'],
+  ['#/?kind=dataset&library=parquet&task=time-series-forecasting', 'datasets'],
+  ['#/dataset/marketlab/ticks-by-day', 'datasets'],
+  ['#/dataset/northwind/instruct-mix-2', 'datasets'],
+  ['#/dataset/meridian-ai/solstice-prompts', 'empty'],
+  ['#/dataset/halden/code-review-comments-with-a-very-long-dataset-name-for-layout-tests', 'empty'],
+  ['#/downloads', 'datasets'],
+  ['#/library', 'datasets'],
   ['#/downloads', 'default'],
   ['#/downloads', 'waiting-storage'],
   ['#/library', 'default'],
@@ -22,7 +33,7 @@ const screens: [string, string][] = [
 
 for (const width of [360, 768, 1024, 1440, 2200]) {
   test(`no horizontal overflow at ${width}px`, async ({ page }) => {
-    test.setTimeout(90_000);
+    test.setTimeout(150_000);
     await page.setViewportSize({ width, height: 800 });
     for (const [hash, scenario] of screens) {
       await open(page, hash, scenario);
