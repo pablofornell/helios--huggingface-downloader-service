@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { mock, open } from './helpers';
 
 test('shows speed, progress, files and time left', async ({ page }) => {
@@ -175,4 +175,36 @@ test('a focus that the user moved elsewhere stays there', async ({ page }) => {
   await mock(page, (world) => world.change('northwind/Aurora-30B-Instruct', { state: 'paused' }, true));
   await expect(page.getByTestId('job-paused')).toHaveCount(2);
   await expect(link).toBeFocused();
+});
+
+test.describe('the arc of the running download', () => {
+  test.use({ timezoneId: 'Europe/Madrid' });
+  const DAY = '2026-12-03T12:00:00+01:00';
+  const NIGHT = '2026-12-03T23:00:00+01:00';
+  const arc = (page: Page) => page.getByTestId('job-hero').getByRole('progressbar').first();
+  const color = (page: Page) => arc(page).locator('svg > path').nth(1).evaluate((el) => getComputedStyle(el).stroke);
+
+  test('has a sun by day, and a moon with its color at night', async ({ page }) => {
+    await page.clock.setFixedTime(new Date(DAY));
+    await open(page, '#/downloads');
+    await expect(arc(page)).toHaveAttribute('data-sky', 'day');
+    await expect(arc(page).locator('g.rays')).toHaveCount(1);
+    await expect(arc(page).getByTestId('arc-moon')).toHaveCount(0);
+    const day = await color(page);
+    const value = await arc(page).getAttribute('aria-valuenow');
+    await page.clock.setFixedTime(new Date(NIGHT));
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await expect(arc(page)).toHaveAttribute('data-sky', 'night');
+    await expect(arc(page).getByTestId('arc-moon')).toBeVisible();
+    await expect(arc(page).locator('g.rays')).toHaveCount(0);
+    expect(await color(page)).not.toBe(day);
+    // The place on the arc is still the progress.
+    expect(await arc(page).getAttribute('aria-valuenow')).toBe(value);
+  });
+
+  test('a waiting download has a hollow moon at night', async ({ page }) => {
+    await page.clock.setFixedTime(new Date(NIGHT));
+    await open(page, '#/downloads', 'waiting-hf');
+    await expect(arc(page).getByTestId('arc-moon')).toHaveAttribute('fill', 'var(--surface)');
+  });
 });

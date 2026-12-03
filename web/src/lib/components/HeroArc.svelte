@@ -1,25 +1,13 @@
 <script lang="ts">
   // The sun's path over the search box, for the local time. At night the moon takes it. Decoration only.
-  import { here, pointAt, skyAt, skyColor, sunPath } from '../sun';
+  import { here, MOON, pointAt, skyAt, skyColor, sunPath } from '../sun';
+  import { minuteClock } from '../state/minute.svelte';
 
   const GAP = 27; // free space around the sun
 
   let width = $state(1024);
-  let now = $state(Date.now());
-  const sky = $derived(skyAt(now, here(new Date(now))));
-
-  // A hidden tab stands still. It catches up when it is shown.
-  $effect(() => {
-    const tick = () => {
-      if (!document.hidden) now = Date.now();
-    };
-    const timer = setInterval(tick, 60_000);
-    document.addEventListener('visibilitychange', tick);
-    return () => {
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', tick);
-    };
-  });
+  const clock = minuteClock();
+  const sky = $derived(skyAt(clock.now, here(new Date(clock.now))));
 
   const curve = $derived(sunPath(width));
   const total = $derived(curve.at(-1)!.s);
@@ -77,7 +65,7 @@
         {/each}
         <circle r="11.5" fill="var(--tone)" />
       {:else}
-        <path d="M3.6 -11.4A12 12 0 1 0 11.4 3.6A9.4 9.4 0 0 1 3.6 -11.4Z" fill="var(--tone)" />
+        <path d={MOON} fill="var(--tone)" />
       {/if}
     </g>
   </svg>

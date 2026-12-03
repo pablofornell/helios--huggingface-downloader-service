@@ -260,7 +260,7 @@ test.describe('the hero', () => {
         minutes: running,
         setInterval: (run: () => void, wait: number) => {
           const id = set(run, wait);
-          if (wait === 60_000 && new Error().stack!.includes('HeroArc')) running.add(id);
+          if (wait === 60_000 && new Error().stack!.includes('minute.svelte')) running.add(id);
           return id;
         },
         clearInterval: (id: number) => {

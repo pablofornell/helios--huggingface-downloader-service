@@ -101,6 +101,9 @@ export function skyColor(sky: Pick<Sky, 'day' | 'elevation'>, suffix: '' | '-lin
   return `color-mix(in oklab, var(--sky-${b}${suffix}) ${part}%, var(--sky-${a}${suffix}))`;
 }
 
+/** A crescent around the middle, 12 px in radius. */
+export const MOON = 'M3.6 -11.4A12 12 0 1 0 11.4 3.6A9.4 9.4 0 0 1 3.6 -11.4Z';
+
 export interface PathPoint {
   x: number;
   y: number;

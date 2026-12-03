@@ -81,6 +81,7 @@ test('storage status is visible on every screen', async ({ page }) => {
 });
 
 test('reduced motion stops the sun', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-06-21T12:00:00Z'));
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await open(page, '#/downloads');
   const turns = page.getByTestId('job-hero').locator('g.rays');

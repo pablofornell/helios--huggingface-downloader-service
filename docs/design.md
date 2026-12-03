@@ -10,7 +10,7 @@ Face logo, emoji or mascot.
 | Form | Where | Meaning |
 |---|---|---|
 | Logo | Header, login, settings, favicon | A sun whose lowest ray is a download arrow |
-| `SunArc` | The running download | The sun moves from left to right. Gray and hollow means waiting |
+| `SunArc` | The running download | The sun moves from left to right with the progress. At night (`lib/sun.ts`) it is a moon, the path has the color of the moon and the ticks are stars. Gray and hollow means waiting |
 | `RayDial` | Rows, cards, files | 12 rays (8 when small) light up with progress |
 | `EmptyState` | Empty and error screens | Rising sun: nothing here yet. Red outline: an error |
 | `HeroArc` | Discover | Decoration only. The sun stands where it is at the local time (`lib/sun.ts`, place from the time zone) and has its color: red, orange, amber, yellow. At night a moon takes the path and the ticks are stars. Below 912 px the whole path is above the heading |
