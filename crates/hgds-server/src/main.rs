@@ -17,6 +17,15 @@ use tracing_subscriber::util::SubscriberInitExt;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
+    // A preview worker reads one Parquet file and exits. It loads no configuration.
+    let mut args = std::env::args_os().skip(1);
+    if args
+        .next()
+        .is_some_and(|a| a == hgds_server::preview::WORKER_FLAG)
+    {
+        return hgds_server::preview::worker_main(args);
+    }
+
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     hgds_server::logging::subscriber(filter, std::io::stdout).init();
 

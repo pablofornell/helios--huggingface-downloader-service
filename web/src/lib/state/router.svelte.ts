@@ -7,6 +7,8 @@ export type Route =
   | { name: 'repo'; kind: RepoKind; id: string; params: URLSearchParams }
   | { name: 'downloads'; params: URLSearchParams }
   | { name: 'library'; params: URLSearchParams }
+  /** The rows of the Parquet files of one job: `#/library/<job>/data?file=…&row=…`. */
+  | { name: 'data'; job: string; params: URLSearchParams }
   | { name: 'settings'; params: URLSearchParams }
   | { name: 'not_found'; params: URLSearchParams };
 
@@ -29,6 +31,7 @@ function parse(hash: string): Route {
     return { name: 'repo', kind, id: parts.slice(1).join('/'), params };
   }
   const name = parts[0];
+  if (parts.length === 3 && name === 'library' && parts[2] === 'data') return { name: 'data', job: parts[1]!, params };
   if (parts.length === 1 && (name === 'downloads' || name === 'library' || name === 'settings')) {
     return { name, params };
   }
@@ -53,6 +56,14 @@ export const href = {
   /** With a job id, the page shows that job and moves the focus to it. */
   downloads: (job?: string) => `#/downloads${buildQuery({ job })}`,
   library: () => '#/library',
+  /** The data preview of a job. `row` is the first row of the page (from 0); `rows` is the page size. */
+  data: (job: string, params?: { file?: string | null; row?: number; rows?: number; view?: 'data' | 'schema' }) =>
+    `#/library/${encodeURIComponent(job)}/data${buildQuery({
+      file: params?.file,
+      row: params?.row ? String(params.row) : null,
+      rows: params?.rows && params.rows !== 50 ? String(params.rows) : null,
+      view: params?.view === 'schema' ? 'schema' : null,
+    })}`,
   /** With a section, the page goes to it and moves the focus there. */
   settings: (section?: 'token' | 'access') => `#/settings${buildQuery({ section })}`,
 };
@@ -98,9 +109,10 @@ class Router {
     const samePage =
       previous.name === this.route.name &&
       !(
-        previous.name === 'repo' &&
-        this.route.name === 'repo' &&
-        (previous.id !== this.route.id || previous.kind !== this.route.kind)
+        (previous.name === 'repo' &&
+          this.route.name === 'repo' &&
+          (previous.id !== this.route.id || previous.kind !== this.route.kind)) ||
+        (previous.name === 'data' && this.route.name === 'data' && previous.job !== this.route.job)
       );
     if (samePage) return;
     window.scrollTo(0, restore);

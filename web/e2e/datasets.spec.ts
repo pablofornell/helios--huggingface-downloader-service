@@ -198,7 +198,7 @@ test('downloads and library name datasets and link to their page', async ({ page
   await expect(page.locator('main h1 + p')).toHaveText(/^5 models, 2 datasets, /);
   const row = page.getByTestId('library').getByRole('listitem').filter({ hasText: 'quiz-mini' });
   await expect(row.getByTestId('kind-tag')).toBeVisible();
-  await expect(row.getByRole('link')).toHaveAttribute('href', '#/dataset/quiz-mini');
+  await expect(row.getByRole('link', { name: 'quiz-mini', exact: true })).toHaveAttribute('href', '#/dataset/quiz-mini');
   await expect(page.getByTestId('library').getByTestId('kind-tag')).toHaveCount(2);
   await page.getByLabel('Filter by name').fill('dataset');
   await expect(page.getByTestId('library').getByRole('listitem')).toHaveCount(2);

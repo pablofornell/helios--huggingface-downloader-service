@@ -22,6 +22,7 @@ else `415 unsupported_media_type`. A foreign `Origin` (host:port differs from `H
 | 404 | `not_found`, `hf_not_found` |
 | 409 | `duplicate_job`, `invalid_state`, `not_initialized`, `form_changed` |
 | 415 | `unsupported_media_type` |
+| 422 | `unreadable_file` (the file is not valid Parquet, or its encoding is not supported) |
 | 429 | `rate_limited` (with `Retry-After`) |
 | 502 | `hf_unavailable` |
 | 503 | `storage_unavailable`, `hf_rate_limited` (with `Retry-After`) |
@@ -140,6 +141,30 @@ A repository has a `kind`: `model` (default everywhere) or `dataset`. Any other 
 - For a dataset `pipeline_tag` and `library_name` are null. `task` filters by the tag `task_categories:<task>`, `library` by the tag `format:<library>` (for example `parquet`).
 - A dataset goes to `<root>/datasets/<owner>/<name>` (`destination`). A dataset without an owner goes to `<root>/datasets/<name>`. A model keeps `<root>/<id>`. A model id whose first part is `datasets` (any case) is refused with 400 `invalid_request`.
 - `duplicate_job` compares kind, id and folder. A dataset `page_url` is `https://huggingface.co/datasets/<id>`.
+
+## Data preview
+
+`GET /api/jobs/{id}/preview?path=data/train.parquet&offset=0&limit=50` shows the schema and one page of rows of a downloaded Parquet file.
+
+- `path`: a file of the job (as in `JobDetail.files`) in the state `done` or `skipped`, with the extension `.parquet` or `.pq` (any case). Else 400 `invalid_request`. The server reads `<destination>/<path>` and never follows a symlink: a symlink gives 400 `invalid_path`.
+- `offset` (default 0) and `limit` (default 50, clamped to 1..200) are integers, else 400 `invalid_request`.
+- Unknown job, or the file is not on the storage -> 404 `not_found`.
+- 422 `unreadable_file`: the file is not valid Parquet (the message gives the reason of the parser), it has more than 10000 columns, its schema is nested more than 64 levels deep, a column chunk is larger than 512 MiB or outside the file, the parse needs too much memory or time, or the answer is larger than 16 MiB.
+- The time limit is 3 times the probe timeout (30 s by default). At most 4 previews read at the same time. The storage hangs or is not mounted -> 503 `storage_unavailable`; a request that gets no turn in its limit also gets 503. The limit ends after the file is open -> 422 `unreadable_file` ("Reading the file at this row took too long"): try a smaller `offset`.
+- A separate process of the server parses the file, with 1 GiB of address space and a CPU limit. A bad file cannot stop the server.
+
+```json
+{"path":"data/train.parquet","size":16097,"num_rows":256,"row_groups":3,"created_by":"parquet-cpp-arrow version 14.0.1","columns":[{"name":"text","type":"string","physical":"BYTE_ARRAY","logical":"String","nullable":true,"compression":"SNAPPY","compressed_bytes":1578,"uncompressed_bytes":5577,"null_count":1}],"offset":0,"rows":[["row 0"]],"truncated":false}
+```
+
+- `columns`: the top-level fields; a struct or list is one column. `type` is short: `string`, `int8`..`int64`, `uint8`..`uint64`, `float`, `double`, `bool`, `binary`, `date`, `time`, `timestamp[ms|us|ns(, UTC)]`, `decimal(p,s)`, `list<t>`, `struct<a: t>`, `map<k, v>`. `physical` and `logical` are null for a group. `nullable`: the field is `OPTIONAL`. `compression` (codec of the first chunk), `compressed_bytes`, `uncompressed_bytes` and `null_count` are summed over all row groups and leaves. `null_count` is null for a group and when a chunk has no statistics. `created_by` may be null.
+- `rows`: arrays in the order of `columns`. `offset` past the end gives `[]`.
+- Cells: null, bool, number, string, array, object (struct). An integer outside ±(2^53-1) is a string. A float NaN or infinity is `"NaN"`, `"Infinity"`, `"-Infinity"`. A date is `"YYYY-MM-DD"`, a timestamp an RFC 3339 string, a time `"HH:MM:SS.fff"`, a decimal a string.
+- Binary: `{"$bytes":2048,"mime":"image/png"}`. `mime` comes from the first bytes: `image/png|jpeg|webp|gif`, `audio/wav|mpeg|flac`, else null.
+- A string longer than 2000 characters: `{"$text":"<first 2000>","length":2500}`. A list longer than 100 items: `{"$list":[<first 100>],"length":150}`. A map is a list of `{"key":k,"value":v}`. A value nested deeper than 8 levels is `"…"`. A struct field whose name starts with `$` gets one more `$` (`$bytes` -> `$$bytes`), so that it is not a marker.
+- The rows of one answer have at most about 2 MiB of JSON. A row that does not fit goes to the next page, so the answer has fewer rows than `limit` and `"truncated":true`. Get the next page with `offset + rows.length`.
+- A row that alone is larger than 2 MiB comes alone and cut: after the budget, each value is `"…"` (a struct gets the key `"…"` and stops; a list stops with `"…"`). The answer then has `"truncated":true` too.
+- The server does not read the row groups before `offset`. In the row group of `offset`, it decodes the rows before `offset` too.
 
 ## Events
 

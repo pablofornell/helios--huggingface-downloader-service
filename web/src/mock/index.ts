@@ -1,7 +1,7 @@
 // Dev-only backend. Choose a scenario with ?scenario=NAME; add &freeze=1 to stop the simulation.
 import type { Access, AccessProfile, RepoKind, Settings, Storage, StorageTest, WaitReason } from '../lib/api/types';
 import { formFor } from './access';
-import { ago, datasets, detail, makeJob, MANY_FILES, models, type MockJob } from './data';
+import { ago, datasets, detail, makeJob, MANY_FILES, models, parquetPreview, type MockJob } from './data';
 
 const TB = 1e12;
 
@@ -84,7 +84,7 @@ export function installMock(): void {
     storage.path = null;
   }
   if (is('not-initialized')) breakStorage('not_initialized', 'The marker file .hgds-root is missing.');
-  if (is('unavailable', 'waiting-storage')) breakStorage('unavailable', 'stat /mnt/models: Stale file handle (os error 116)');
+  if (is('unavailable', 'waiting-storage', 'preview-offline')) breakStorage('unavailable', 'stat /mnt/models: Stale file handle (os error 116)');
   if (is('stalled', 'waiting-stalled')) breakStorage('stalled', 'The last check took longer than 10 s.');
   if (is('full')) storage.free_bytes = 16e9;
 
@@ -143,6 +143,26 @@ export function installMock(): void {
   }
 
   if (is('empty', 'first-run', 'local-fs')) jobs = [];
+  else if (is('preview', 'preview-offline')) {
+    // Done datasets for the data preview: shards, thousands of files, no Parquet, and one broken file.
+    const done = (id: string, minutes: number, extra: { path: string; size: number; lfs: boolean }[] = []) =>
+      makeJob(byId(id, 'dataset'), [...detail(byId(id, 'dataset'), 'main').files, ...extra], {
+        state: 'done',
+        progress: 1,
+        created_at: ago(minutes + 10),
+        finished_at: ago(minutes),
+      });
+    jobs = [
+      done('northwind/instruct-mix-2', 20, [
+        { path: 'raw/legacy-export.parquet', size: 9_400_000, lfs: true },
+        { path: 'raw/huge-export.parquet', size: 41_000_000_000, lfs: true },
+        { path: 'wide/features.parquet', size: 88_000_000, lfs: true },
+      ]),
+      done(MANY_FILES, 60),
+      done('quiz-mini', 90),
+      ...library(),
+    ];
+  }
   else if (is('library-only')) jobs = library();
   else if (is('datasets')) {
     const ds = (id: string, patch: Partial<MockJob> & { progress?: number }) => makeJob(byId(id, 'dataset'), detail(byId(id, 'dataset'), 'main').files, patch);
@@ -447,6 +467,23 @@ export function installMock(): void {
       changed(job);
       return json(wire(job), 201);
     }
+    const preview = /^\/jobs\/([^/]+)\/preview$/.exec(path);
+    if (preview && method === 'GET') {
+      const job = jobs.find((other) => other.id === preview[1]);
+      if (!job) return fail(404, 'not_found', 'No such job.');
+      if (storage.state !== 'ok') return fail(503, 'storage_unavailable', storage.message ?? 'The download folder is not reachable.');
+      const offset = Number(params.get('offset') ?? 0);
+      const limit = Number(params.get('limit') ?? 50);
+      if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 200) {
+        return fail(400, 'invalid_request', 'offset must be 0 or more and limit from 1 to 200.');
+      }
+      const file = job.files.find((other) => other.path === params.get('path'));
+      if (!file || (file.state !== 'done' && file.state !== 'skipped')) return fail(404, 'not_found', 'No such file in this job.');
+      if (/huge/.test(file.path)) return fail(422, 'unreadable_file', 'the file needs too much memory or time to read');
+      const page = parquetPreview(job.model_id, file.path, file.size, offset, limit);
+      if (!page) return fail(422, 'unreadable_file', `${file.path}: Parquet magic bytes not found in footer. Either the file is corrupted or this is not a parquet file.`);
+      return json(page);
+    }
     const match = /^\/jobs\/([^/]+)(?:\/(\w+))?$/.exec(path);
     if (match) {
       const job = jobs.find((other) => other.id === match[1]);
@@ -557,7 +594,9 @@ export function installMock(): void {
     const path = target.pathname.slice(4);
     const stuck = hanging.has(path) || is('slow') && SLOW.has(path) && path !== '/settings';
     await new Promise<void>((resolve, reject) => {
-      const timer = stuck ? undefined : setTimeout(resolve, 60 + Math.random() * 90);
+      // Reading a Parquet file on the share takes a little longer.
+      const late = path.endsWith('/preview') ? 150 + Math.random() * 200 : 0;
+      const timer = stuck ? undefined : setTimeout(resolve, 60 + Math.random() * 90 + late);
       init?.signal?.addEventListener('abort', () => {
         clearTimeout(timer);
         reject(new DOMException('Aborted', 'AbortError'));

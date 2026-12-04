@@ -1,5 +1,6 @@
 <script lang="ts">
   import FolderCheck from '@lucide/svelte/icons/folder-check';
+  import Table2 from '@lucide/svelte/icons/table-2';
   import Trash2 from '@lucide/svelte/icons/trash-2';
   import { untrack } from 'svelte';
   import { removeFromLibrary } from '../lib/actions';
@@ -84,6 +85,7 @@
           <p class="max-lg:flex max-lg:gap-3 lg:text-sm lg:text-ink-2"><span class="block font-mono text-xs leading-5" title="{job.revision}@{job.commit}"><span class="sr-only">{S.library.commit} </span>{shortCommit(job.commit)}</span><span class="block" title={fullDate(job.finished_at)}>{relative(job.finished_at)}</span></p>
           </div>
           <div class="flex items-center gap-1 max-lg:-ml-2.5">
+            <a class="btn btn-ghost btn-icon btn-sm" href={href.data(job.id)} aria-label={S.library.preview(repoLabel(job.kind, job.model_id))} title={S.library.previewTitle}><Table2 size={16} aria-hidden="true" /></a>
             <CopyButton text={job.destination} label={S.library.copyPathOf(repoLabel(job.kind, job.model_id))} visible={S.common.copyOf(S.library.copyPath)} />
             <button type="button" class="btn btn-ghost btn-icon btn-sm" disabled={live.busy.has(job.id)} aria-label={S.library.remove(repoLabel(job.kind, job.model_id))} title={S.library.removeConfirm} onclick={() => removeFromLibrary(job)}><Trash2 size={16} aria-hidden="true" /></button>
           </div>

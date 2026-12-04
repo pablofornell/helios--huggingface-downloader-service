@@ -14,6 +14,7 @@
   import { session } from './lib/state/session.svelte';
   import { toasts } from './lib/state/toasts.svelte';
   import { repoLabel, S } from './lib/strings';
+  import DataPreview from './pages/DataPreview.svelte';
   import Discover from './pages/Discover.svelte';
   import Downloads from './pages/Downloads.svelte';
   import Library from './pages/Library.svelte';
@@ -51,6 +52,8 @@
         return repoLabel(route.kind, route.id);
       case 'not_found':
         return S.notFound.title;
+      case 'data':
+        return S.preview.title;
       default:
         return S.nav[route.name];
     }
@@ -96,6 +99,8 @@
       <Downloads />
     {:else if route.name === 'library'}
       <Library />
+    {:else if route.name === 'data'}
+      {#key route.job}<DataPreview job={route.job} />{/key}
     {:else if route.name === 'settings'}
       <Settings />
     {:else}

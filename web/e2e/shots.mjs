@@ -12,6 +12,10 @@ const test = async (page, path) => {
   await page.getByTestId('test-result').waitFor();
 };
 
+const toPreview = (name) => async (page) => {
+  await page.getByRole('link', { name: `Preview data of ${name}` }).click();
+  await page.locator('[data-testid="row-range"], main h2').first().waitFor();
+};
 const screens = [
   ['login', 'login', ''],
   ['login-error', 'login', '', async (page) => { await page.getByLabel('Password', { exact: true }).fill('x'); await page.keyboard.press('Enter'); await page.getByText('not correct').waitFor(); }],
@@ -76,6 +80,15 @@ const screens = [
   ['palette-dataset', 'datasets', '#/downloads', async (page) => { await page.keyboard.press('Control+k'); await page.keyboard.type('northwind/instruct-mix-2'); }],
   ['palette-unsupported', 'default', '#/downloads', async (page) => { await page.keyboard.press('Control+k'); await page.keyboard.type('https://huggingface.co/spaces/a/b'); }],
   ['not-found', 'default', '#/nothing'],
+  ['preview', 'preview', '#/library', toPreview('northwind/instruct-mix-2 (dataset)')],
+  ['preview-inspect', 'preview', '#/library', async (page) => { await toPreview('northwind/instruct-mix-2 (dataset)')(page); await page.getByRole('gridcell').nth(2).click(); }],
+  ['preview-schema', 'preview', '#/library', async (page) => { await toPreview('northwind/instruct-mix-2 (dataset)')(page); await page.getByRole('tab', { name: /Schema/ }).click(); }],
+  ['preview-paging', 'preview', '#/library', async (page) => { await toPreview('northwind/instruct-mix-2 (dataset)')(page); await page.evaluate(() => window.__mock.hang('/jobs/job-1/preview')); await page.getByRole('button', { name: 'Next page' }).click(); }],
+  ['preview-files', 'preview', '#/library', async (page) => { await toPreview('marketlab/ticks-by-day (dataset)')(page); await page.getByTestId('file-picker').click(); }],
+  ['preview-error', 'preview', '#/library', async (page) => { await toPreview('northwind/instruct-mix-2 (dataset)')(page); await page.getByTestId('file-picker').click(); await page.keyboard.type('legacy'); await page.keyboard.press('Enter'); await page.getByText(/magic bytes/).waitFor(); }],
+  ['preview-none', 'preview', '#/library', toPreview('quiz-mini (dataset)')],
+  ['preview-wide', 'preview', '#/library', async (page) => { await toPreview('northwind/instruct-mix-2 (dataset)')(page); await page.getByTestId('file-picker').click(); await page.keyboard.type('wide/'); await page.keyboard.press('Enter'); await page.getByText('Rows 1–50 of 500').waitFor(); await page.locator('td').first().click(); await page.keyboard.press('Escape'); await page.keyboard.press('End'); }],
+  ['preview-loading', 'slow', '#/library/job-1/data'],
 ].filter(([name]) => !only || new RegExp(only).test(name));
 
 await mkdir(out, { recursive: true });

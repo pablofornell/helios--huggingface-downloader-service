@@ -9,6 +9,7 @@ pub mod download;
 pub mod events;
 pub mod hub;
 pub mod logging;
+pub mod preview;
 pub mod queue;
 pub mod routes;
 pub mod storage;

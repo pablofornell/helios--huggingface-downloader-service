@@ -59,6 +59,8 @@ The storage status is in the header at every width. The smallest supported width
 - `KindTag` marks a dataset. A model has no mark. `lib/datasets.ts` knows the files and tags of datasets.
 - `FileTree`, `Presets`, `SpaceMeter`: choosing files. `JobHero`, `JobRow`, `JobFiles`: downloads.
 - `TokenSettings`, `AccessProfileForm`: sections of Settings. `AccessPanel`, `AccessDialog`: access to a gated model or dataset.
+- `DataGrid`, `CellValue`, `CellInspector`, `FilePicker`, `SchemaTable`, `ColumnType`: the data preview
+  (`pages/DataPreview.svelte`, `lib/preview.ts`). It shows the Parquet files of a finished download.
 - `PlainText`: text of strangers (`lib/untrusted.ts`), as text nodes and https links only.
 - `Palette`: Ctrl/Cmd+K. `/` focuses the search on Discover.
 
@@ -77,6 +79,9 @@ The storage status is in the header at every width. The smallest supported width
   message the page shows the banner and connects again. It counts as connected at the first message.
 - **Requests have a time limit**: 15 seconds; 60 for storage tests and saving settings; 90 for everything
   that asks Hugging Face (search, model, new download).
+- **The data preview** is at `#/library/<job>/data`. The server reads one page of rows (`GET /api/jobs/{id}/preview`),
+  never the whole file. The address keeps the file, the row and the view, and replaces itself, so Back goes to the
+  Library. The page keeps the last 24 pages and cancels an old request when the user moves on.
 - **A download sends the commit that the page shows**, so the files are exactly those on the screen.
 - **Presets** always keep config, tokenizer, code, license and README files. A GGUF preset takes all parts of one
   quantization plus one vision projector (F16 first). The high noise and low noise files of one video model

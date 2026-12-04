@@ -8,6 +8,7 @@ import type {
   JobDetail,
   ModelDetail,
   ModelPage,
+  Preview,
   RepoKind,
   Settings,
   SortKey,
@@ -178,6 +179,12 @@ export const api = {
   jobAction: (id: string, action: JobAction) =>
     request<Job>('POST', `/jobs/${encodeURIComponent(id)}/${action}`),
   deleteJob: (id: string) => request<void>('DELETE', `/jobs/${encodeURIComponent(id)}`),
+  /** Rows of a Parquet file of a job. The server reads the network share, so it can take its time. */
+  preview: (id: string, path: string, offset: number, limit: number, signal?: AbortSignal) =>
+    request<Preview>('GET', `/jobs/${encodeURIComponent(id)}/preview?${new URLSearchParams({ path, offset: String(offset), limit: String(limit) })}`, {
+      signal,
+      limit: LIMIT.storage,
+    }),
 
   settings: () => request<Settings>('GET', '/settings'),
   saveSettings: (change: SettingsChange) =>

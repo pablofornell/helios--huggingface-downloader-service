@@ -1,4 +1,4 @@
-import type { Job, JobFile, ModelDetail, ModelFile, ModelSummary, RepoKind } from '../lib/api/types';
+import type { Cell, Job, JobFile, ModelDetail, ModelFile, ModelSummary, Preview, PreviewColumn, RepoKind } from '../lib/api/types';
 
 export const NOW = Date.now();
 export const ago = (minutes: number): string => new Date(NOW - minutes * 60_000).toISOString();
@@ -274,5 +274,211 @@ export function makeJob(
     finished_at: null,
     files: jobFiles,
     ...rest,
+  };
+}
+
+/* ------------------------------------------------------------ Parquet */
+
+type Column = PreviewColumn;
+const column = (name: string, type: string, physical: string | null, logical: string | null, compression = 'SNAPPY', nullable = true): Column => ({
+  name,
+  type,
+  physical,
+  logical,
+  nullable,
+  compression,
+  compressed_bytes: 0,
+  uncompressed_bytes: 0,
+  null_count: 0,
+});
+
+function random(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const hash = (text: string): number => {
+  let h = 0x811c9dc5;
+  for (const char of text) h = Math.imul(h ^ char.charCodeAt(0), 0x01000193) >>> 0;
+  return h;
+};
+
+const WORDS = 'the a sun ray river stone light north quiet model answer question data table value step check result simple clear short long small large first next river field summer winter garden letter number column row page file read write'.split(' ');
+const pick = <T>(r: () => number, list: readonly T[]): T => list[Math.floor(r() * list.length)]!;
+function sentence(r: () => number, words: number): string {
+  const out = Array.from({ length: words }, () => pick(r, WORDS));
+  out[0] = out[0]!.charAt(0).toUpperCase() + out[0]!.slice(1);
+  return `${out.join(' ')}.`;
+}
+function paragraph(r: () => number, sentences: number): string {
+  return Array.from({ length: sentences }, () => sentence(r, 6 + Math.floor(r() * 12))).join(r() < 0.2 ? '\n\n' : ' ');
+}
+
+const TEXT_CAP = 2000;
+const LIST_CAP = 100;
+const text = (value: string): Cell => (value.length > TEXT_CAP ? { $text: value.slice(0, TEXT_CAP), length: value.length } : value);
+
+interface Schema {
+  columns: Column[];
+  rows: number;
+  groups: number;
+  createdBy: string;
+  /** Rows that fit in the 2 MiB budget of one answer. */
+  budget: number;
+  row: (r: () => number, i: number) => Cell[];
+}
+
+function instructSchema(path: string): Schema {
+  const split = /validation/.test(path) ? 5000 : /test/.test(path) ? 2500 : 41_217 + (hash(path) % 900);
+  const sources = ['forum', 'docs', 'chat', 'books', 'code-review', 'wiki'];
+  return {
+    rows: split,
+    groups: Math.ceil(split / 10_000),
+    createdBy: 'parquet-cpp-arrow version 14.0.1',
+    budget: 120,
+    columns: [
+      column('id', 'int64', 'INT64', null, 'ZSTD', false),
+      column('prompt', 'string', 'BYTE_ARRAY', 'String'),
+      column('response', 'string', 'BYTE_ARRAY', 'String', 'ZSTD'),
+      column('source', 'string', 'BYTE_ARRAY', 'String'),
+      column('score', 'double', 'DOUBLE', null),
+      column('turns', 'int32', 'INT32', null),
+      column('is_safe', 'bool', 'BOOLEAN', null),
+      column('created_at', 'timestamp[us, UTC]', 'INT64', 'Timestamp(isAdjustedToUTC=true, timeUnit=microseconds)'),
+      column('tags', 'list<string>', null, null),
+      column('meta', 'struct<lang: string, tokens: int32, model: string>', null, null),
+      column('image', 'binary', 'BYTE_ARRAY', null, 'UNCOMPRESSED'),
+      column('embedding', 'list<float>', null, null, 'UNCOMPRESSED'),
+      column('price', 'decimal(10, 2)', 'FIXED_LEN_BYTE_ARRAY', 'Decimal(precision=10, scale=2)'),
+      column('day', 'date', 'INT32', 'Date'),
+      column('user_id', 'uint64', 'INT64', 'Int(bitWidth=64, isSigned=false)'),
+    ],
+    row: (r, i) => {
+      const long = r() < 0.12;
+      const tags = Array.from({ length: Math.floor(r() * 4) }, () => pick(r, ['math', 'code', 'safety', 'casual', 'science', 'long-form']));
+      const time = Date.UTC(2024, 0, 1) + Math.floor(r() * 300 * 86_400_000) + Math.floor(r() * 1e6);
+      const score = r();
+      const kind = r();
+      return [
+        1_000_000 + i,
+        r() < 0.04 ? '' : sentence(r, 5 + Math.floor(r() * 14)).replace(/\.$/, '?'),
+        text(long ? paragraph(r, 60 + Math.floor(r() * 80)) : paragraph(r, 1 + Math.floor(r() * 4))),
+        pick(r, sources),
+        score < 0.05 ? null : score < 0.08 ? 'NaN' : Math.round(score * 10_000) / 1000,
+        1 + Math.floor(r() * 8),
+        r() < 0.93,
+        `${new Date(time).toISOString().slice(0, 23)}${String(Math.floor(r() * 1000)).padStart(3, '0')}Z`,
+        // The server writes "…" where its budget ran out.
+        i % 50 === 7 ? '…' : tags,
+        { lang: pick(r, ['en', 'es', 'de', 'fr', 'ja']), tokens: 40 + Math.floor(r() * 3000), model: pick(r, ['writer-a', 'writer-b', null as never]) },
+        kind < 0.3 ? null : { $bytes: 1200 + Math.floor(r() * 240_000), mime: kind < 0.75 ? 'image/png' : kind < 0.95 ? 'image/jpeg' : null },
+        { $list: Array.from({ length: LIST_CAP }, () => Math.round((r() * 2 - 1) * 1e4) / 1e4), length: 768 },
+        r() < 0.1 ? null : (r() * 9000).toFixed(2),
+        new Date(time).toISOString().slice(0, 10),
+        r() < 0.3 ? String(9_007_199_254_740_993n + BigInt(i)) : 40_000_000 + Math.floor(r() * 1e9),
+      ];
+    },
+  };
+}
+
+function tickSchema(path: string): Schema {
+  const rows = /date=2008-01-02\//.test(path) ? 0 : 2000 + (hash(path) % 6000);
+  const day = /date=(\d{4}-\d{2}-\d{2})/.exec(path)?.[1] ?? '2007-01-02';
+  const start = Date.parse(`${day}T14:30:00Z`);
+  return {
+    rows,
+    groups: rows ? 1 : 0,
+    createdBy: 'polars-1.9.0',
+    budget: 200,
+    columns: [
+      column('ts', 'timestamp[ns]', 'INT64', 'Timestamp(isAdjustedToUTC=false, timeUnit=nanoseconds)', 'LZ4', false),
+      column('symbol', 'string', 'BYTE_ARRAY', 'String', 'LZ4', false),
+      column('bid', 'double', 'DOUBLE', null, 'LZ4'),
+      column('ask', 'double', 'DOUBLE', null, 'LZ4'),
+      column('bid_size', 'int32', 'INT32', null, 'LZ4'),
+      column('ask_size', 'int32', 'INT32', null, 'LZ4'),
+      column('venue', 'string', 'BYTE_ARRAY', 'String', 'LZ4'),
+      column('halted', 'bool', 'BOOLEAN', null, 'LZ4'),
+      column('conditions', 'list<string>', null, null, 'LZ4'),
+    ],
+    row: (r, i) => {
+      const mid = 40 + (hash(day) % 400) / 3 + Math.sin(i / 50) * 2;
+      return [
+        new Date(start + i * 2300 + Math.floor(r() * 2000)).toISOString().replace('Z', `${String(Math.floor(r() * 1e6)).padStart(6, '0')}`),
+        pick(r, ['AURA', 'BRKW', 'CRTG', 'FJRD']),
+        Math.round((mid - r() * 0.04) * 100) / 100,
+        r() < 0.01 ? null : Math.round((mid + r() * 0.04) * 100) / 100,
+        100 * (1 + Math.floor(r() * 40)),
+        100 * (1 + Math.floor(r() * 40)),
+        pick(r, ['XNYS', 'XNAS', 'ARCX', 'BATS']),
+        r() < 0.002,
+        r() < 0.7 ? [] : [pick(r, ['@', 'F', 'T', 'I'])],
+      ];
+    },
+  };
+}
+
+/** 2,000 columns, some with names that objects already have. */
+function wideSchema(): Schema {
+  const names = ['constructor', '__proto__', 'toString', 'hasOwnProperty'];
+  return {
+    rows: 500,
+    groups: 1,
+    createdBy: 'parquet-cpp-arrow version 16.1.0',
+    budget: 200,
+    columns: [
+      column(names[0]!, 'string', 'BYTE_ARRAY', 'String', 'ZSTD'),
+      column(names[1]!, 'int64', 'INT64', null, 'ZSTD'),
+      column(names[2]!, 'bool', 'BOOLEAN', null, 'ZSTD'),
+      column(names[3]!, 'double', 'DOUBLE', null, 'ZSTD'),
+      ...Array.from({ length: 1996 }, (_, i) => column(`f${String(i + 4).padStart(4, '0')}`, 'float', 'FLOAT', null, 'ZSTD')),
+    ],
+    row: (r, i) => [
+      `sample-${i}`,
+      i * 7,
+      r() < 0.5,
+      Math.round(r() * 1e4) / 100,
+      ...Array.from({ length: 1996 }, () => Math.round(r() * 1000) / 1000),
+    ],
+  };
+}
+
+/** One page of a Parquet file. Null when the file is not Parquet that a reader understands. */
+export function parquetPreview(id: string, path: string, size: number, offset: number, limit: number): Preview | null {
+  if (/legacy|broken/.test(path) || !/\.(?:parquet|pq)$/i.test(path)) return null;
+  const schema = id === MANY_FILES ? tickSchema(path) : /^wide\//.test(path) ? wideSchema() : instructSchema(path);
+  const seed = hash(path);
+  const end = Math.min(schema.rows, offset + Math.min(limit, schema.budget));
+  const rows: Cell[][] = [];
+  for (let i = offset; i < end; i += 1) rows.push(schema.row(random(seed ^ Math.imul(i + 1, 2654435761)), i));
+  const r = random(seed);
+  const weights = schema.columns.map((one) => (/string|list|binary/.test(one.type) ? 6 : 1) * (0.5 + r()));
+  const sum = weights.reduce((a, b) => a + b, 0);
+  const columns = schema.columns.map((one, i) => {
+    const disk = Math.round((size * weights[i]!) / sum);
+    const nested = one.physical === null;
+    return {
+      ...one,
+      compressed_bytes: disk,
+      uncompressed_bytes: one.compression === 'UNCOMPRESSED' ? disk : Math.round(disk * (1.4 + r() * 3)),
+      null_count: !one.nullable ? 0 : nested && r() < 0.5 ? null : Math.floor(schema.rows * r() * 0.08),
+    };
+  });
+  return {
+    path,
+    size,
+    num_rows: schema.rows,
+    row_groups: schema.groups,
+    created_by: schema.createdBy,
+    columns,
+    offset,
+    rows,
+    truncated: end < Math.min(schema.rows, offset + limit),
   };
 }

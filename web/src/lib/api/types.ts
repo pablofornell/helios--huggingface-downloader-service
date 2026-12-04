@@ -20,6 +20,7 @@ export type ErrorCode =
   | 'storage_unavailable'
   | 'hf_rate_limited'
   | 'insufficient_space'
+  | 'unreadable_file'
   | 'internal';
 
 /** Codes that only appear inside a job. */
@@ -199,3 +200,50 @@ export interface Access {
 }
 
 export type AccessAnswers = Record<string, string | boolean>;
+
+/** A column of a Parquet file. `physical` and `logical` are null for nested columns. */
+export interface PreviewColumn {
+  name: string;
+  /** A short type: string, int64, timestamp[us, UTC], list<string>, struct<a: int32>... */
+  type: string;
+  physical: string | null;
+  logical: string | null;
+  nullable: boolean;
+  compression: string | null;
+  compressed_bytes: number | null;
+  uncompressed_bytes: number | null;
+  null_count: number | null;
+}
+
+/** Binary data. Only its size and type come. */
+export interface BytesCell {
+  $bytes: number;
+  mime: string | null;
+}
+/** The first characters of a long string. */
+export interface TextCell {
+  $text: string;
+  length: number;
+}
+/** The first items of a long list. */
+export interface ListCell {
+  $list: Cell[];
+  length: number;
+}
+
+/** Big integers, decimals, dates, times and NaN come as strings. Too deep values are "…". */
+export type Cell = null | boolean | number | string | Cell[] | BytesCell | TextCell | ListCell | { [key: string]: Cell };
+
+/** One page of rows of a Parquet file, with its metadata. */
+export interface Preview {
+  path: string;
+  size: number;
+  num_rows: number;
+  row_groups: number;
+  created_by: string | null;
+  columns: PreviewColumn[];
+  offset: number;
+  rows: Cell[][];
+  /** The server stopped early because the rows are large. The next page starts at offset + rows.length. */
+  truncated: boolean;
+}

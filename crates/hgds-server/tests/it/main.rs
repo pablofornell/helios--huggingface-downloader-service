@@ -8,6 +8,7 @@ mod datasets;
 mod events;
 mod hub;
 mod jobs;
+mod preview;
 mod settings;
 // The fake Hub and CDN of the engine tests, shared.
 #[allow(dead_code)]

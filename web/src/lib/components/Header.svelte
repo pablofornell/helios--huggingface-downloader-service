@@ -24,7 +24,7 @@
     { name: 'library', label: S.nav.library, href: href.library(), icon: Library },
     { name: 'settings', label: S.nav.settings, href: href.settings(), icon: SettingsIcon },
   ];
-  const current = $derived(router.route.name === 'repo' ? 'discover' : router.route.name);
+  const current = $derived(router.route.name === 'repo' ? 'discover' : router.route.name === 'data' ? 'library' : router.route.name);
   const busy = $derived(live.running.length + live.queued.length);
 </script>
 

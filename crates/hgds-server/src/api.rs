@@ -26,6 +26,7 @@ use crate::auth::{self, Auth};
 use crate::config::Config;
 use crate::db::{Db, DbError, RepoKind};
 use crate::hub::{Credential, HubClient, HubError, SearchPage, SearchParams, Sort, TokenSource};
+use crate::preview::{self, Previews};
 use crate::queue::{self, Queue};
 use crate::storage::{Limits, Storage};
 use crate::token::{self, TokenFile};
@@ -54,6 +55,7 @@ pub enum ErrorCode {
     NotInitialized,
     FormChanged,
     UnsupportedMediaType,
+    UnreadableFile,
     RateLimited,
     HfUnavailable,
     StorageUnavailable,
@@ -80,6 +82,7 @@ impl ErrorCode {
             Self::NotInitialized => "not_initialized",
             Self::FormChanged => "form_changed",
             Self::UnsupportedMediaType => "unsupported_media_type",
+            Self::UnreadableFile => "unreadable_file",
             Self::RateLimited => "rate_limited",
             Self::HfUnavailable => "hf_unavailable",
             Self::StorageUnavailable => "storage_unavailable",
@@ -102,6 +105,7 @@ impl ErrorCode {
                 StatusCode::CONFLICT
             }
             Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::UnreadableFile => StatusCode::UNPROCESSABLE_ENTITY,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::HfUnavailable => StatusCode::BAD_GATEWAY,
             Self::StorageUnavailable | Self::HfRateLimited => StatusCode::SERVICE_UNAVAILABLE,
@@ -281,6 +285,8 @@ pub struct AppState {
     pub assets: Arc<dyn Assets>,
     /// The token saved in the interface.
     pub token_file: TokenFile,
+    /// The threads that read file previews.
+    pub previews: Previews,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -314,6 +320,7 @@ impl AppState {
             hub.set_credential(Some(saved));
         }
         let auth = Arc::new(Auth::new(&config.password));
+        let previews = Previews::new(storage.limits().probe_timeout);
         let queue = Queue::start(db.clone(), hub.clone(), storage, engine)?;
         Ok(Self {
             config: Arc::new(config),
@@ -325,6 +332,7 @@ impl AppState {
             ping_interval: events::PING_INTERVAL,
             assets: Arc::new(web::Embedded),
             token_file,
+            previews,
         })
     }
 }
@@ -345,6 +353,7 @@ pub fn router(state: AppState) -> Router {
         .route("/jobs/{id}/resume", post(routes::resume_job))
         .route("/jobs/{id}/retry", post(routes::retry_job))
         .route("/jobs/{id}/cancel", post(routes::cancel_job))
+        .route("/jobs/{id}/preview", get(preview::preview))
         .route(
             "/settings",
             get(routes::get_settings).put(routes::put_settings),
