@@ -64,7 +64,7 @@ async fn read_the_settings() {
         body["allowed_roots"],
         json!([api.dir.path().to_str().unwrap()])
     );
-    assert_eq!(body["version"], "0.1.0");
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     // The token itself is never shown.
     assert!(!body.to_string().contains("hf_api_token"));
 

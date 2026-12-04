@@ -23,7 +23,10 @@ async fn health_is_public() {
     let resp = app.client.get(app.url("/api/health")).send().await.unwrap();
     assert_eq!(resp.status(), 200);
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body, json!({"status": "ok", "version": "0.1.0"}));
+    assert_eq!(
+        body,
+        json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")})
+    );
 }
 
 #[tokio::test]

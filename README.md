@@ -258,6 +258,18 @@ In this repo, `scripts/cargo-capped.sh` runs cargo with a memory limit. Use it i
 
 If the Playwright tests report missing browsers, run `pnpm exec playwright install`.
 
+### CI and releases
+
+- `.github/workflows/ci.yml` runs on every push to `main` and on every pull request. It runs the web checks and the Playwright tests, then rustfmt, clippy and the tests of the server and of the desktop app.
+- `.github/workflows/release.yml` runs when you push a tag `vX.Y.Z`. The tag must be equal to the version in `Cargo.toml`, `apps/desktop/src-tauri/tauri.conf.json` and `web/package.json`. It publishes a GitHub release with the server binary `hgds-server-linux-x86_64`, the desktop app for Linux and Windows, and `SHA256SUMS`. A manual run of this workflow (Actions tab, "Run workflow") builds everything but publishes nothing.
+
+To make a release: change the version in the three files, run `cargo check` to update `Cargo.lock`, commit, then:
+
+```sh
+git tag -a v0.2.0 -m "HGDS 0.2.0"
+git push origin main v0.2.0
+```
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
