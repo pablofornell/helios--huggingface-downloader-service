@@ -852,8 +852,11 @@ fn shutdown_is_bounded_while_the_storage_hangs() {
 async fn slow_but_moving_storage_is_not_stalled() {
     // Hashing a large part takes longer than the limit but makes progress.
     let files = vec![file("f.bin", data(80_000_000, 1), true)];
+    // Well below the time of the hash, also on a fast CPU (GitHub runners hash this in about
+    // 0.9 s), and far above the time of one 1 MiB step of the hash.
+    let stall = Duration::from_millis(400);
     let mut l = limits();
-    l.write_stall = Duration::from_secs(1);
+    l.write_stall = stall;
     l.write_buffer = 1 << 20;
     l.sync_every = 1 << 30;
     let e = Engine::start_with(&files, Limits { ..l }).await;
@@ -874,9 +877,6 @@ async fn slow_but_moving_storage_is_not_stalled() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let took = start.elapsed();
-    assert!(
-        took > Duration::from_secs(1),
-        "too fast to prove it: {took:?}"
-    );
+    assert!(took > stall, "too fast to prove it: {took:?}");
     e.wait(&id, JobState::Done).await;
 }
