@@ -489,9 +489,19 @@ async fn a_change_right_after_the_first_snapshot_is_not_lost() {
     api.wait_state(&first, "running").await;
     let queue = &api.state.queue;
 
+    // Hold the call thread, so the snapshot cannot be read during the first poll: calls run
+    // in order, one at a time. Without this a fast thread can answer before the poll ends.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let mut blocker = Box::pin(queue.run(move |_| {
+        let _ = held.recv();
+        Ok(())
+    }));
+    assert!(poll!(&mut blocker).is_pending());
     let stop = CancellationToken::new();
     let mut opening = Box::pin(feed(queue.clone(), stop, PING_INTERVAL, || true));
     assert!(poll!(&mut opening).is_pending());
+    release.send(()).unwrap();
+    blocker.await.unwrap();
     flush(queue).await; // the snapshot was read
     queue.pause(&second).unwrap();
     let mut stream = Box::pin(opening.await.unwrap());

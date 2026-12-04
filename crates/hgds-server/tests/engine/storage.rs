@@ -524,7 +524,19 @@ async fn hung_write_is_shown_and_everything_stays_responsive() {
         .map(|i| file(&format!("f{i}"), data(60_000, i), true))
         .collect();
     let e = Engine::start(&files).await;
-    let mut events = e.queue.subscribe();
+    // Read the events while the job runs: on a slow machine the job makes more events than
+    // the broadcast buffer holds, and a receiver that only reads at the end lags.
+    let mut broadcast = e.queue.subscribe();
+    let (forward, mut events) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let event = broadcast.recv().await;
+            let closed = event.is_err();
+            if forward.send(event).is_err() || closed {
+                return;
+            }
+        }
+    });
     for f in &files {
         e.net
             .always(&f.path, Reply::Slow(2048, Duration::from_millis(10)));
@@ -566,9 +578,9 @@ async fn hung_write_is_shown_and_everything_stays_responsive() {
     let wait = Duration::from_secs(2);
     while storage_states.last() != Some(&StorageState::Ok) || !events.is_empty() {
         match tokio::time::timeout(wait, events.recv()).await {
-            Ok(Ok(Event::Storage(s))) => storage_states.push(s.state),
-            Ok(Ok(Event::Job(d))) if d.job.row.id == id => waits.push(d.job.row.wait_reason),
-            Ok(Ok(_)) => {}
+            Ok(Some(Ok(Event::Storage(s)))) => storage_states.push(s.state),
+            Ok(Some(Ok(Event::Job(d)))) if d.job.row.id == id => waits.push(d.job.row.wait_reason),
+            Ok(Some(Ok(_))) => {}
             other => panic!("{other:?} after {storage_states:?}"),
         }
     }
