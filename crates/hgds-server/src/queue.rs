@@ -133,6 +133,8 @@ struct Live {
 struct LiveView {
     done: u64,
     received: u64,
+    /// Bytes read by the checks of whole files: their progress is sent too.
+    checked: u64,
     files_done: usize,
     wait: Option<WaitReason>,
     states: Vec<FileState>,
@@ -143,6 +145,7 @@ impl Live {
         let mut view = LiveView {
             done: 0,
             received: 0,
+            checked: 0,
             files_done: 0,
             wait: None,
             states: Vec::with_capacity(self.files.len()),
@@ -150,6 +153,7 @@ impl Live {
         for (_, f) in &self.files {
             view.done += f.done.load(Ordering::Relaxed);
             view.received += f.received.load(Ordering::Relaxed);
+            view.checked += f.checked().unwrap_or(0);
             let (state, wait) = f.status();
             view.states.push(state);
             if matches!(state, FileState::Done | FileState::Skipped) {
@@ -803,6 +807,10 @@ impl Inner {
                     i64::try_from(now.done.load(Ordering::Relaxed)).unwrap_or(i64::MAX);
                 if running {
                     file.state = now.status().0;
+                    file.checked_bytes = now
+                        .checked()
+                        .filter(|_| file.state == FileState::Verifying)
+                        .map(|c| i64::try_from(c).unwrap_or(i64::MAX));
                 }
             }
         }
@@ -1012,6 +1020,14 @@ impl Inner {
             outcome = self.work(&job, &live, &mut workers) => outcome,
             () = self.watch(&live) => Outcome::Stopped,
         };
+        // A stop ends the storage calls at once, with an error. On another thread that
+        // error can end the work in the same poll that found no stop yet.
+        let outcome = match outcome {
+            Outcome::Unavailable(_) | Outcome::Failed { .. } if live.stop.is_cancelled() => {
+                Outcome::Stopped
+            }
+            outcome => outcome,
+        };
         // After this no worker is left that could open a new storage thread.
         workers.shutdown().await;
         self.db.save_progress(&job.id, &live.progress())?;
@@ -1145,6 +1161,8 @@ impl Inner {
                     self.db.set_file_state(&job.id, &row.path, state, None)?;
                     file.set_state(state);
                 }
+                // The error of a call that the stop ended is not the file's.
+                Err(_) if live.stop.is_cancelled() => return Err(Outcome::Stopped),
                 Err(e) => {
                     if let FileError::Failed { message, .. } = &e {
                         let failed = FileState::Failed;

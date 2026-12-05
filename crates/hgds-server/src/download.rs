@@ -38,16 +38,26 @@ pub(crate) struct LiveFile {
     pub(crate) done: AtomicU64,
     /// Bytes received from the network and written in this run.
     pub(crate) received: AtomicU64,
+    /// Bytes read so far by the check of a whole file; [`NOT_CHECKING`] otherwise.
+    checked: AtomicU64,
     status: Mutex<(FileState, Option<WaitReason>)>,
 }
+
+const NOT_CHECKING: u64 = u64::MAX;
 
 impl LiveFile {
     pub(crate) fn new(file: &FileRow) -> Self {
         Self {
             done: AtomicU64::new(u64::try_from(file.done_bytes).unwrap_or(0)),
             received: AtomicU64::new(0),
+            checked: AtomicU64::new(NOT_CHECKING),
             status: Mutex::new((file.state, None)),
         }
+    }
+
+    /// How far the check that reads the whole file is, while it runs.
+    pub(crate) fn checked(&self) -> Option<u64> {
+        Some(self.checked.load(Ordering::Relaxed)).filter(|&c| c != NOT_CHECKING)
     }
 
     pub(crate) fn set_state(&self, state: FileState) {
@@ -252,11 +262,13 @@ struct Part {
     root: RootDir,
     dir: OwnedFd,
     file: File,
-    /// Length of the content that was hashed and written.
+    /// Length of the content that was written.
     offset: u64,
     /// Length that is known to be on stable storage.
     synced: u64,
-    hasher: Hasher,
+    /// The hash of the content so far. `None` after a resume: the content from
+    /// before is not read again then, and [`PartFile::finish`] reads the whole file once.
+    hasher: Option<Hasher>,
 }
 
 /// The state that lives on the storage thread of one file.
@@ -333,6 +345,7 @@ impl PartFile {
         Ok(Some(sha256))
     }
 
+    /// Reads `len` bytes of a whole file into `hasher`, and shows how far it is.
     fn hash_file(
         &self,
         file: &File,
@@ -340,6 +353,15 @@ impl PartFile {
         hasher: &mut Hasher,
         ctl: &DiskCtl,
     ) -> Result<(), StorageError> {
+        /// The progress goes away with the check, also when it fails.
+        struct Checking<'a>(&'a AtomicU64);
+        impl Drop for Checking<'_> {
+            fn drop(&mut self) {
+                self.0.store(NOT_CHECKING, Ordering::Relaxed);
+            }
+        }
+        let checking = Checking(&self.live.checked);
+        checking.0.store(0, Ordering::Relaxed);
         self.storage
             .hook(FsOp::Read, &self.file.path)
             .during("Cannot read a file")?;
@@ -348,6 +370,12 @@ impl PartFile {
         let mut buf = vec![0; HASH_BUFFER];
         let mut at = 0;
         while at < len {
+            if at > 0 {
+                // Each piece is a storage call of its own, also for the test hook.
+                self.storage
+                    .hook(FsOp::Read, &self.file.path)
+                    .during("Cannot read a file")?;
+            }
             ctl.check()?;
             let want = usize::try_from(len - at).map_or(HASH_BUFFER, |n| n.min(HASH_BUFFER));
             let n = file
@@ -360,6 +388,7 @@ impl PartFile {
             }
             hasher.update(&buf[..n]);
             at += n as u64;
+            checking.0.store(at, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -372,7 +401,7 @@ impl PartFile {
             .during("Cannot sync the model folder")
     }
 
-    /// Checks an existing final file, else opens the part and hashes what it has.
+    /// Checks an existing final file, else opens the part.
     /// `Some` is the SHA-256 of a correct final file.
     fn prepare(&mut self, ctl: &DiskCtl) -> Result<Option<String>, StorageError> {
         let root = self.storage.open_root(&self.root_path)?;
@@ -423,9 +452,9 @@ impl PartFile {
             file.set_len(0).during("Cannot reset the temporary file")?;
             offset = 0;
         }
-        let mut hasher = Hasher::new(&self.file);
-        self.hash_file(&file, offset, &mut hasher, ctl)?;
-        let root = self.storage.reopen_root(&self.root_path, &root)?;
+        // What is there already is not read now: on a large file over NFS that takes
+        // as long as a download. It is checked with the rest in `finish`.
+        let hasher = (offset == 0).then(|| Hasher::new(&self.file));
         self.live.done.store(offset, Ordering::Relaxed);
         self.part = Some(Part {
             root,
@@ -469,7 +498,9 @@ impl PartFile {
             part.forget_unsynced();
             return Err(e).during("Cannot write the file");
         }
-        part.hasher.update(data);
+        if let Some(hasher) = &mut part.hasher {
+            hasher.update(data);
+        }
         part.offset += data.len() as u64;
         let (offset, pending) = (part.offset, part.offset - part.synced);
         self.live.done.store(offset, Ordering::Relaxed);
@@ -511,7 +542,7 @@ impl PartFile {
             .during("Cannot reset the temporary file")?;
         part.offset = 0;
         part.synced = 0;
-        part.hasher = hasher;
+        part.hasher = Some(hasher);
         self.live.done.store(0, Ordering::Relaxed);
         Ok(())
     }
@@ -523,6 +554,7 @@ impl PartFile {
     }
 
     /// Verifies the complete part and moves it into place. A bad part is deleted.
+    /// After a resume this reads the whole part once; a pause or cancel then leaves it.
     fn finish(&mut self, ctl: &DiskCtl) -> Result<Finish, StorageError> {
         let size = file_size(&self.file);
         let name = self.part_name();
@@ -538,9 +570,19 @@ impl PartFile {
             .part
             .take()
             .ok_or_else(|| StorageError::Failed("The file is not open.".to_owned()))?;
-        let hasher = std::mem::replace(&mut part.hasher, Hasher::new(&self.file));
-        let verified = hasher.verify(&self.file);
-        let (Some(sha256), true) = (verified, on_disk.len() == size && part.offset == size) else {
+        let complete = on_disk.len() == size && part.offset == size;
+        let verified = match part.hasher.take() {
+            _ if !complete => None,
+            Some(hasher) => hasher.verify(&self.file),
+            None => {
+                let mut hasher = Hasher::new(&self.file);
+                self.hash_file(&part.file, size, &mut hasher, ctl)?;
+                // The read can take long: look at the storage again before the move.
+                part.root = self.storage.reopen_root(&self.root_path, &part.root)?;
+                hasher.verify(&self.file)
+            }
+        };
+        let Some(sha256) = verified else {
             rustix::fs::unlinkat(&part.dir, &name, AtFlags::empty())
                 .during("Cannot delete the bad temporary file")?;
             self.live.done.store(0, Ordering::Relaxed);
@@ -857,6 +899,7 @@ mod tests {
             error: None,
             blob_id: blob.to_owned(),
             sha256: sha256.map(str::to_owned),
+            checked_bytes: None,
         }
     }
 

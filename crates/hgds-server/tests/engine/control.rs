@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use hgds_server::api::ErrorCode;
-use hgds_server::db::{JobState, WaitReason};
+use hgds_server::db::{FileState, JobState, WaitReason};
 use hgds_server::queue::Event;
 
 use crate::support::*;
@@ -517,4 +517,43 @@ async fn event_and_status_shapes_match_the_contract() {
         "free_bytes message path reserve_bytes state total_bytes"
     );
     assert_eq!(v["state"], "ok");
+}
+
+/// A stop ends the storage calls of the job at once, and those calls end with an
+/// error. That error belongs to the stop: the job is not failed, and no file is.
+/// Many small files keep the engine busy with finished files, as when it was seen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_is_never_taken_for_a_storage_failure() {
+    let files: Vec<_> = (0..600)
+        .map(|i| file(&format!("d{:03}/f.bin", i), data(300 + i % 50, i), true))
+        .collect();
+    for round in 0..12u64 {
+        let e = Engine::start_with(&files, patient_limits()).await;
+        e.db.set_parallel_files(8).unwrap();
+        let id = e.create().await;
+        let at = 10 + 5 * round as i64;
+        e.wait_job(&id, "files done", |d| d.job.row.files_done >= at)
+            .await;
+        let paused = round % 2 == 0;
+        if paused {
+            e.queue.pause(&id).unwrap();
+        }
+        // Returns when the run of the job has ended and written its outcome.
+        e.queue.shutdown().await;
+        let d = e.queue.get(&id).unwrap();
+        let want = if paused {
+            JobState::Paused
+        } else {
+            JobState::Queued
+        };
+        assert_eq!(
+            d.job.row.state, want,
+            "round {round}: {:?}",
+            d.job.row.error
+        );
+        assert_eq!(d.job.row.error, None, "round {round}");
+        for f in &d.files {
+            assert_ne!(f.state, FileState::Failed, "round {round}: {:?}", f.error);
+        }
+    }
 }

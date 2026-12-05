@@ -585,6 +585,8 @@ pub struct Faults {
 #[derive(Default)]
 struct FaultsInner {
     hang: Mutex<Vec<FsOp>>,
+    /// Calls of this kind hang once this many of them went through.
+    hang_after: Mutex<Vec<(FsOp, usize)>>,
     released: Condvar,
     errors: Mutex<Vec<(FsOp, i32)>>,
     /// Every call that reached the storage, after any hang.
@@ -600,6 +602,12 @@ impl Faults {
 
     fn call(&self, op: FsOp, path: &str) -> io::Result<()> {
         let mut hang = self.inner.hang.lock().unwrap();
+        let passed = self.count(op);
+        let after = self.inner.hang_after.lock().unwrap();
+        if after.iter().any(|&(o, n)| o == op && passed >= n) && !hang.contains(&op) {
+            hang.push(op);
+        }
+        drop(after);
         if hang.contains(&op) {
             // Counted only here: a call that does not hang was never waiting.
             self.inner.waiting.fetch_add(1, Ordering::SeqCst);
@@ -628,7 +636,13 @@ impl Faults {
         self.inner.hang.lock().unwrap().push(op);
     }
 
+    /// Calls of this kind hang until `release`, once `n` of them went through.
+    pub fn hang_after(&self, op: FsOp, n: usize) {
+        self.inner.hang_after.lock().unwrap().push((op, n));
+    }
+
     pub fn release(&self) {
+        self.inner.hang_after.lock().unwrap().clear();
         self.inner.hang.lock().unwrap().clear();
         self.inner.released.notify_all();
     }
@@ -720,6 +734,17 @@ pub fn limits() -> Limits {
         queue_depth: 2,
         sync_every: 64 * 1024,
         shutdown: Duration::from_secs(2),
+    }
+}
+
+/// For tests that are not about slow storage. Under load a real `fsync` in the
+/// temporary folder takes seconds now and then, and with [`limits`] the engine then
+/// rightly reports the storage as stalled.
+pub fn patient_limits() -> Limits {
+    Limits {
+        probe_timeout: Duration::from_secs(30),
+        write_stall: Duration::from_secs(30),
+        ..limits()
     }
 }
 
@@ -822,6 +847,23 @@ impl Engine {
 
     pub fn part_path(&self, id: &str, file: &str) -> PathBuf {
         self.temp_dir(id).join(format!("{file}.part"))
+    }
+
+    /// A storage thread of the engine still has the part open, so it may still write
+    /// to it. Without the file a thread cannot write; it closes it when it ends.
+    pub fn part_open(&self, id: &str, file: &str) -> bool {
+        let part = self.part_path(id, file);
+        let part = part.to_str().unwrap();
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            // A deleted file shows as "<path> (deleted)".
+            .any(|target| {
+                target
+                    .to_str()
+                    .is_some_and(|t| t == part || t.starts_with(&format!("{part} (")))
+            })
     }
 
     pub fn part_len(&self, id: &str, file: &str) -> u64 {

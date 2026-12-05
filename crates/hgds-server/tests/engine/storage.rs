@@ -134,6 +134,7 @@ async fn marker_that_vanishes_during_the_hash_of_an_existing_file() {
     }
 }
 
+/// A resumed part is read once, in the final check: the marker goes away during it.
 #[tokio::test]
 async fn marker_that_vanishes_during_the_hash_of_a_part() {
     let files = one_file();
@@ -142,21 +143,26 @@ async fn marker_that_vanishes_during_the_hash_of_a_part() {
     let id = e.create().await;
     e.wait_part(&id, "big.bin", 20_000).await;
     e.queue.pause(&id).unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let before = e.part_len(&id, "big.bin");
-    let asked = e.net.resolves("big.bin").len();
+    e.wait(&id, JobState::Paused).await;
     e.faults.hang(FsOp::Read);
     e.queue.resume(&id).unwrap();
     eventually("read hangs", || e.faults.waiting() > 0).await;
+    assert_eq!(e.part_len(&id, "big.bin"), 100_000);
+    let asked = e.net.resolves("big.bin").len();
     e.remove_marker();
     e.faults.release();
-    e.wait_job(&id, "storage wait", |d| d.job.row.wait_reason.is_some())
+    let d = e
+        .wait_job(&id, "storage wait", |d| d.job.row.wait_reason.is_some())
         .await;
-    assert_eq!(e.part_len(&id, "big.bin"), before);
-    assert_eq!(e.net.resolves("big.bin").len(), asked);
+    // The check ended: its progress is not shown any longer.
+    assert_eq!(d.files[0].checked_bytes, None);
+    assert!(!e.final_path("big.bin").exists());
+    assert_eq!(e.part_len(&id, "big.bin"), 100_000);
     e.put_marker();
     e.wait(&id, JobState::Done).await;
     e.assert_files(&files);
+    // Only the check ran again.
+    assert_eq!(e.net.resolves("big.bin").len(), asked);
 }
 
 #[tokio::test]
@@ -306,7 +312,8 @@ async fn io_errors_wait_for_the_storage() {
     let files = one_file();
     for errno in [EIO, ESTALE, 107] {
         for op in [FsOp::Write, FsOp::Rename] {
-            let e = Engine::start(&files).await;
+            // Slowness is not what this test is about: only the errors count.
+            let e = Engine::start_with(&files, patient_limits()).await;
             e.faults.fail(op, errno);
             let id = e.create().await;
             let d = e
@@ -474,7 +481,8 @@ async fn root_that_becomes_a_symlink_out_fails_the_job() {
 #[tokio::test]
 async fn test_and_initialize() {
     let dir = tempfile::tempdir().unwrap();
-    let s = storage_in(dir.path());
+    // A test writes and syncs a file: not always quick on a busy disk.
+    let s = Storage::new(vec![dir.path().to_owned()], patient_limits(), None);
     let root = dir.path().join("models");
     let path = root.to_str().unwrap();
 
@@ -509,7 +517,11 @@ async fn test_and_initialize() {
     for op in [FsOp::Write, FsOp::Sync, FsOp::Rename] {
         let faults = Faults::default();
         faults.fail(op, ENOSPC);
-        let s = Storage::new(vec![dir.path().to_owned()], limits(), Some(faults.hook()));
+        let s = Storage::new(
+            vec![dir.path().to_owned()],
+            patient_limits(),
+            Some(faults.hook()),
+        );
         let t = s.test(path).await.unwrap();
         assert!(t.exists && !t.writable && t.message.is_some());
         assert_eq!(tree(&root), before, "a failed test leaves nothing behind");

@@ -136,7 +136,11 @@ export function installMock(): void {
       }
     }
     const last = job.files.findLast((file) => file.state === 'done');
-    if (last && job.state === 'running') last.state = 'verifying';
+    if (last && job.state === 'running') {
+      last.state = 'verifying';
+      // A resumed file is read once more at the end, for its check.
+      if (is('checking')) last.checked_bytes = Math.round(last.size * 0.375);
+    }
     job.files_done = job.files.filter((file) => file.state === 'done').length;
     job.done_bytes = job.files.reduce((sum, file) => sum + file.done_bytes, 0);
     job.eta_seconds = job.speed_bps ? Math.round((job.total_bytes - job.done_bytes) / job.speed_bps) : null;

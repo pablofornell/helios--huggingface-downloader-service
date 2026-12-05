@@ -52,6 +52,7 @@
   }
 
   const ORDER: Record<FileState, number> = { failed: 0, downloading: 1, verifying: 2, pending: 3, done: 4, skipped: 5 };
+  // A `verifying` file that is read whole for its check has `checked_bytes`: its rows show that read.
   const files = $derived(live.files[job.id]);
   // The list of a job never changes, so sorting it once is enough. Events come twice a second.
   const total = $derived(files?.length ?? 0);
@@ -71,7 +72,7 @@
     // A row whose file did not change keeps its object, so it is not drawn again.
     const rows = groups.flat().slice(0, limit).map((file) => {
       const old = before.get(file.path);
-      return old && old.state === file.state && old.done_bytes === file.done_bytes && old.error === file.error && old.size === file.size ? old : file;
+      return old && old.state === file.state && old.done_bytes === file.done_bytes && old.checked_bytes === file.checked_bytes && old.error === file.error && old.size === file.size ? old : file;
     });
     before = new Map(rows.map((file) => [file.path, file]));
     return rows;
@@ -91,6 +92,8 @@
   <ul class="divide-y divide-line" data-testid="job-files">
     {#each shown as file (file.path)}
       {@const open = file.state === 'downloading' || file.state === 'verifying'}
+      {@const checked = file.state === 'verifying' ? file.checked_bytes : undefined}
+      {@const shownBytes = checked ?? file.done_bytes}
       <li class="grid grid-cols-[1.25rem_minmax(0,1fr)_auto] items-center gap-x-2.5 py-2 text-sm sm:grid-cols-[1.25rem_minmax(0,3fr)_minmax(6rem,2fr)_9.5rem]">
         <span class="flex justify-center">
           {#if file.state === 'done' || file.state === 'skipped'}
@@ -98,7 +101,7 @@
           {:else if file.state === 'failed'}
             <CircleAlert size={16} class="text-danger" aria-hidden="true" />
           {:else if open}
-            <RayDial size={20} value={fraction(file.done_bytes, file.size)} tone={job.state === 'running' && !job.wait_reason ? 'sun' : 'muted'} />
+            <RayDial size={20} value={fraction(shownBytes, file.size)} tone={job.state === 'running' && !job.wait_reason ? 'sun' : 'muted'} />
           {:else}
             <CircleDashed size={15} class="text-ink-3" aria-hidden="true" />
           {/if}
@@ -108,7 +111,7 @@
           {#if file.state === 'done' || file.state === 'skipped' || file.state === 'pending'}
             {#if file.state !== 'done'}<span class={file.state === 'pending' ? 'max-sm:sr-only' : ''}>{S.fileState[file.state]}{', '}</span>{:else}<span class="sr-only">{S.fileState.done}{', '}</span>{/if}{bytes(file.size)}
           {:else if file.state === 'verifying'}
-            {S.fileState.verifying}
+            {S.fileState.verifying}{#if checked !== undefined}{', '}<span class="nums">{percent(checked, file.size)}%</span>{/if}
           {:else if file.state === 'failed'}
             <span class="font-semibold text-danger">{S.fileState.failed}</span>
           {:else}
@@ -118,7 +121,7 @@
         </span>
         <span class="max-sm:col-span-2 max-sm:col-start-2">
           {#if open}
-            <span class="block max-sm:pt-1.5"><Bar thin value={fraction(file.done_bytes, file.size)} label={S.downloads.progressOf(file.path)} tone={file.state === 'verifying' ? 'ok' : job.state === 'running' && !job.wait_reason ? 'sun' : 'muted'} /></span>
+            <span class="block max-sm:pt-1.5"><Bar thin value={fraction(shownBytes, file.size)} label={checked === undefined ? S.downloads.progressOf(file.path) : S.downloads.checkOf(file.path)} tone={file.state === 'verifying' ? 'ok' : job.state === 'running' && !job.wait_reason ? 'sun' : 'muted'} /></span>
           {:else if file.error}
             <span class="block text-xs text-danger [overflow-wrap:anywhere]">{file.error}</span>
           {/if}

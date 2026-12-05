@@ -111,6 +111,8 @@ export interface JobFile {
   done_bytes: number;
   state: FileState;
   error: string | null;
+  /** Only while a `verifying` file is read whole for its check: the bytes read so far. Older servers never send it. */
+  checked_bytes?: number;
 }
 
 export interface JobDetail extends Job {

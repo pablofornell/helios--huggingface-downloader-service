@@ -71,6 +71,8 @@ Optional `task` (Hub pipeline tag) and `library` (Hub tag, for example `gguf`, `
 
 `JobDetail` = `Job` + `"files":[{"path":"a","size":10,"done_bytes":5,"state":"pending|downloading|verifying|done|skipped|failed","error":null}]` (`error` as a string).
 
+- `checked_bytes` (optional, number): only on a `verifying` file of a running job while the server reads the whole file for its checksum, as it does for a file that already exists and for a file that was resumed. It counts the bytes read so far, from 0 to `size`. It is absent otherwise; a client may ignore it.
+
 - `GET /api/jobs` -> `{"jobs":[Job]}` newest first.
 - `POST /api/jobs` `{"model_id":"org/name","revision":"main","files":["a"]}` -> 201 `JobDetail`. `files` null/absent = all. Unknown or empty list -> 400. Same model and destination unfinished -> 409 `duplicate_job`; a failed job counts as unfinished, so delete or cancel it first. No configured download path (for a dataset: no download path and no dataset folder) -> 409 `not_initialized`. Optional `commit` (40 hex): the job uses exactly this commit, and `revision` stays the label that is shown. It must be the commit the client showed to the user. An unknown commit -> `hf_not_found`; not 40 hex -> `invalid_request`.
 - `GET /api/jobs/{id}` -> `JobDetail`

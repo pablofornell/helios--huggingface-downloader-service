@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use hgds_server::api::ErrorCode;
 use hgds_server::db::{FileState, JobState, WaitReason};
+use hgds_server::storage::FsOp;
 
 use crate::support::*;
 
@@ -527,4 +528,237 @@ async fn parallel_limit_is_kept() {
     e.wait(&id, JobState::Done).await;
     e.assert_files(&files);
     assert_eq!(e.net.peak.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+// ---- resume without reading the part again ----
+
+/// Starts the one file, pauses it with `have` bytes or more in its part.
+async fn paused_with_a_part(replies: &[Reply]) -> (Engine, String, u64) {
+    paused_with(&one_file(), replies).await
+}
+
+async fn paused_with(files: &[FakeFile], replies: &[Reply]) -> (Engine, String, u64) {
+    let e = Engine::start(files).await;
+    e.net.script("big.bin", replies);
+    let id = e.create().await;
+    e.wait_part(&id, "big.bin", 20_000).await;
+    e.queue.pause(&id).unwrap();
+    e.wait(&id, JobState::Paused).await;
+    // The state changes before the storage thread ends: a write may still run.
+    eventually("the part is closed", || !e.part_open(&id, "big.bin")).await;
+    let have = e.part_len(&id, "big.bin");
+    (e, id, have)
+}
+
+/// Three pieces for the final check: the first, the one where a test stops it, one more.
+const BIG: usize = 2_500_000;
+const PIECE: i64 = 1 << 20;
+
+fn bigger_file() -> Vec<FakeFile> {
+    vec![file("big.bin", data(BIG, 1), true)]
+}
+
+#[tokio::test]
+async fn a_resume_goes_on_at_once_without_reading_the_part() {
+    // The second request sends nothing: the job stays at what the part had.
+    let (e, id, have) = paused_with_a_part(&[Reply::HangAfter(40_000), Reply::HangAfter(0)]).await;
+    assert_eq!(e.faults.count(FsOp::Read), 0);
+    // A read would hang: the download must not need one to go on.
+    e.faults.hang(FsOp::Read);
+    e.queue.resume(&id).unwrap();
+    eventually("the next request", || e.net.cdn_seen("big.bin").len() == 2).await;
+    let range = e.net.cdn_seen("big.bin")[1].range.clone();
+    assert_eq!(range, Some(format!("bytes={have}-")));
+    let d = e.queue.get(&id).unwrap();
+    assert_eq!(d.files[0].done_bytes, have as i64);
+    assert_eq!(d.job.row.done_bytes, have as i64);
+    assert_eq!(d.files[0].state, FileState::Downloading);
+    assert_eq!(e.faults.waiting(), 0);
+    // The rest comes; then the whole part is read once, for the check.
+    e.queue.pause(&id).unwrap();
+    e.wait(&id, JobState::Paused).await;
+    e.queue.resume(&id).unwrap();
+    eventually("the final check reads", || e.faults.waiting() > 0).await;
+    assert_eq!(e.part_len(&id, "big.bin"), 100_000);
+    assert!(!e.final_path("big.bin").exists());
+    e.faults.release();
+    e.wait(&id, JobState::Done).await;
+    e.assert_files(&one_file());
+    assert_eq!(e.faults.count(FsOp::Read), 1);
+}
+
+#[tokio::test]
+async fn a_part_changed_while_paused_is_caught_at_the_end() {
+    let (e, id, have) = paused_with_a_part(&[Reply::HangAfter(40_000)]).await;
+    // Same length, other bytes: only a full read can see it.
+    let part = e.part_path(&id, "big.bin");
+    let mut bytes = std::fs::read(&part).unwrap();
+    bytes[..100].fill(0xAA);
+    std::fs::write(&part, &bytes).unwrap();
+    assert_eq!(e.part_len(&id, "big.bin"), have);
+    e.queue.resume(&id).unwrap();
+    e.wait(&id, JobState::Done).await;
+    e.assert_files(&one_file());
+    // The bad part was thrown away and the file downloaded once more from the start,
+    // with its hash made on the way: one read in all.
+    let ranges: Vec<_> = e
+        .net
+        .cdn_seen("big.bin")
+        .into_iter()
+        .map(|s| s.range)
+        .collect();
+    assert_eq!(ranges.len(), 3, "{ranges:?}");
+    assert_eq!(ranges[1], Some(format!("bytes={have}-")));
+    assert_eq!(ranges[2], None);
+    assert_eq!(e.faults.count(FsOp::Read), 1);
+}
+
+#[tokio::test]
+async fn a_pause_during_the_final_check_keeps_the_part() {
+    let (e, id, _) = paused_with_a_part(&[Reply::HangAfter(40_000)]).await;
+    e.faults.hang(FsOp::Read);
+    e.queue.resume(&id).unwrap();
+    eventually("the final check reads", || e.faults.waiting() > 0).await;
+    // The check shows how far it is, in the state `verifying`.
+    let d = e.queue.get(&id).unwrap();
+    assert_eq!(d.files[0].state, FileState::Verifying);
+    assert_eq!(d.files[0].checked_bytes, Some(0));
+    assert_eq!(d.files[0].done_bytes, 100_000);
+    let json = serde_json::to_value(&d).unwrap();
+    assert_eq!(json["files"][0]["checked_bytes"], 0);
+    let asked = e.net.all_cdn_seen().len();
+
+    e.queue.pause(&id).unwrap();
+    e.faults.release();
+    let d = e.wait(&id, JobState::Paused).await;
+    assert_eq!(d.files[0].checked_bytes, None);
+    let json = serde_json::to_value(&d).unwrap();
+    assert!(json["files"][0].get("checked_bytes").is_none(), "{json}");
+    assert_eq!(e.part_len(&id, "big.bin"), 100_000);
+    assert!(!e.final_path("big.bin").exists());
+    // Only the check runs again.
+    e.queue.resume(&id).unwrap();
+    e.wait(&id, JobState::Done).await;
+    e.assert_files(&one_file());
+    assert_eq!(e.net.all_cdn_seen().len(), asked);
+    assert_eq!(e.faults.count(FsOp::Read), 2);
+}
+
+#[tokio::test]
+async fn a_download_without_a_resume_is_not_read_again() {
+    let files = three_files();
+    let e = Engine::start(&files).await;
+    let id = e.create().await;
+    e.wait(&id, JobState::Done).await;
+    e.assert_files(&files);
+    assert_eq!(e.faults.count(FsOp::Read), 0);
+}
+
+#[tokio::test]
+async fn a_cancel_during_the_final_check_places_nothing() {
+    let (e, id, _) = paused_with_a_part(&[Reply::HangAfter(40_000)]).await;
+    e.faults.hang(FsOp::Read);
+    e.queue.resume(&id).unwrap();
+    eventually("the final check reads", || e.faults.waiting() > 0).await;
+    e.queue.cancel(&id).unwrap();
+    e.faults.release();
+    e.wait(&id, JobState::Cancelled).await;
+    // Once the part is closed, nothing can move it any more.
+    eventually("the part is closed", || !e.part_open(&id, "big.bin")).await;
+    eventually("the temporary folder is gone", || !e.temp_dir(&id).exists()).await;
+    assert!(!e.final_path("big.bin").exists());
+}
+
+#[tokio::test]
+async fn a_pause_in_the_middle_of_the_final_check_keeps_the_part() {
+    let files = bigger_file();
+    let (e, id, _) = paused_with(&files, &[Reply::HangAfter(40_000)]).await;
+    // The first piece of the check is read; the second waits.
+    e.faults.hang_after(FsOp::Read, 1);
+    e.queue.resume(&id).unwrap();
+    eventually("the second piece waits", || e.faults.waiting() > 0).await;
+    let d = e.queue.get(&id).unwrap();
+    assert_eq!(d.files[0].state, FileState::Verifying);
+    assert_eq!(d.files[0].checked_bytes, Some(PIECE));
+    let asked = e.net.all_cdn_seen().len();
+
+    e.queue.pause(&id).unwrap();
+    e.faults.release();
+    e.wait(&id, JobState::Paused).await;
+    eventually("the part is closed", || !e.part_open(&id, "big.bin")).await;
+    // The check stopped where it was: the third piece was never read.
+    assert_eq!(e.faults.count(FsOp::Read), 2);
+    assert_eq!(e.part_len(&id, "big.bin"), BIG as u64);
+    assert!(!e.final_path("big.bin").exists());
+    // The next run checks the whole part again, and downloads nothing.
+    e.queue.resume(&id).unwrap();
+    e.wait(&id, JobState::Done).await;
+    e.assert_files(&files);
+    assert_eq!(e.net.all_cdn_seen().len(), asked);
+    assert_eq!(e.faults.count(FsOp::Read), 2 + 3);
+}
+
+#[tokio::test]
+async fn a_cancel_in_the_middle_of_the_final_check_places_nothing() {
+    let files = bigger_file();
+    let (e, id, _) = paused_with(&files, &[Reply::HangAfter(40_000)]).await;
+    e.faults.hang_after(FsOp::Read, 1);
+    e.queue.resume(&id).unwrap();
+    eventually("the second piece waits", || e.faults.waiting() > 0).await;
+    assert_eq!(
+        e.queue.get(&id).unwrap().files[0].checked_bytes,
+        Some(PIECE)
+    );
+
+    e.queue.cancel(&id).unwrap();
+    e.faults.release();
+    e.wait(&id, JobState::Cancelled).await;
+    eventually("the part is closed", || !e.part_open(&id, "big.bin")).await;
+    eventually("the temporary folder is gone", || !e.temp_dir(&id).exists()).await;
+    assert_eq!(e.faults.count(FsOp::Read), 2);
+    assert!(!e.final_path("big.bin").exists());
+}
+
+#[tokio::test]
+async fn a_resumed_part_that_is_wrong_twice_fails() {
+    let (e, id, have) =
+        paused_with_a_part(&[Reply::HangAfter(40_000), Reply::Normal, Reply::Garbage]).await;
+    let part = e.part_path(&id, "big.bin");
+    let mut bytes = std::fs::read(&part).unwrap();
+    bytes[..100].fill(0xAA);
+    std::fs::write(&part, &bytes).unwrap();
+    e.queue.resume(&id).unwrap();
+    e.expect_error(&id, "hash_mismatch").await;
+    assert!(!e.final_path("big.bin").exists());
+    assert!(!part.exists());
+    // The deferred check found the first bad copy; the fresh one was hashed on the way.
+    let ranges: Vec<_> = e
+        .net
+        .cdn_seen("big.bin")
+        .into_iter()
+        .map(|s| s.range)
+        .collect();
+    assert_eq!(ranges.len(), 3, "{ranges:?}");
+    assert_eq!(ranges[1], Some(format!("bytes={have}-")));
+    assert_eq!(ranges[2], None);
+    assert_eq!(e.faults.count(FsOp::Read), 1);
+}
+
+#[tokio::test]
+async fn a_check_that_ended_shows_no_progress_later() {
+    let files = one_file();
+    let e = Engine::start(&files).await;
+    // Right size, wrong content: read whole, then downloaded in one go.
+    std::fs::create_dir_all(e.root().join(MODEL)).unwrap();
+    std::fs::write(e.final_path("big.bin"), vec![7; 100_000]).unwrap();
+    e.faults.hang(FsOp::Rename);
+    let id = e.create().await;
+    eventually("the move waits", || e.faults.waiting() > 0).await;
+    let d = e.queue.get(&id).unwrap();
+    assert_eq!(d.files[0].state, FileState::Verifying);
+    assert_eq!(d.files[0].checked_bytes, None);
+    e.faults.release();
+    e.wait(&id, JobState::Done).await;
+    e.assert_files(&files);
+    assert_eq!(e.faults.count(FsOp::Read), 1);
 }

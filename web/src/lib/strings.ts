@@ -303,6 +303,7 @@ export const S = {
     filesFailed: 'The file list did not load.',
     filesLoading: 'Loading the file list',
     progressOf: (name: string) => `Progress of ${name}`,
+    checkOf: (name: string) => `Check of ${name}`,
     position: (n: number) => (n === 1 ? 'Next in line' : `Number ${n} in line`),
     actions: {
       pause: 'Pause',

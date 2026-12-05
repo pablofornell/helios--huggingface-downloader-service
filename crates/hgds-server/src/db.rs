@@ -240,6 +240,10 @@ pub struct FileRow {
     /// Known up front for LFS files, filled in after download for the others.
     #[serde(skip_serializing)]
     pub sha256: Option<String>,
+    /// While a `verifying` file is read whole for its check: the bytes read so far.
+    /// Live only, never stored; absent from the API otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_bytes: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -375,6 +379,7 @@ fn file_from_row(row: &Row<'_>) -> rusqlite::Result<FileRow> {
         error: row.get(4)?,
         blob_id: row.get(5)?,
         sha256: row.get(6)?,
+        checked_bytes: None,
     })
 }
 

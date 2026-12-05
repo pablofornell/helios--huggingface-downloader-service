@@ -96,6 +96,17 @@ test('completion is announced and the job moves to the library', async ({ page }
   await expect(page.getByTestId('library').getByRole('listitem').first()).toContainText('Aurora-30B');
 });
 
+test('a file that is checked shows how far the check is', async ({ page }) => {
+  await open(page, '#/downloads');
+  const files = page.getByTestId('job-hero').getByTestId('job-files');
+  // Without the progress of the check: as before.
+  await expect(files).toContainText(/Checking(?!,)/);
+  await expect(files.getByRole('progressbar', { name: /^Check of / })).toHaveCount(0);
+  await open(page, '#/downloads', 'checking');
+  await expect(files).toContainText('Checking, 37%');
+  await expect(files.getByRole('progressbar', { name: /^Check of / })).toHaveAttribute('aria-valuenow', '37');
+});
+
 test('file list of a row, and its error', async ({ page }) => {
   await open(page, '#/downloads');
   await page.getByTestId('job-paused').getByRole('button', { name: '4 files' }).click();
