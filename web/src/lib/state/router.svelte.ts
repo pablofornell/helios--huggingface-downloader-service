@@ -55,7 +55,8 @@ export const href = {
     })}`,
   /** With a job id, the page shows that job and moves the focus to it. */
   downloads: (job?: string) => `#/downloads${buildQuery({ job })}`,
-  library: () => '#/library',
+  /** The parameters are the filters of the list: see `libraryParams`. */
+  library: (params?: Record<string, string | null | undefined>) => `#/library${buildQuery(params)}`,
   /** The data preview of a job. `row` is the first row of the page (from 0); `rows` is the page size. */
   data: (job: string, params?: { file?: string | null; row?: number; rows?: number; view?: 'data' | 'schema' }) =>
     `#/library/${encodeURIComponent(job)}/data${buildQuery({
