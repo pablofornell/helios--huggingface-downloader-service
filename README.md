@@ -263,11 +263,19 @@ If the Playwright tests report missing browsers, run `pnpm exec playwright insta
 - `.github/workflows/ci.yml` runs on every push to `main` and on every pull request. It runs the web checks and the Playwright tests, then rustfmt, clippy and the tests of the server and of the desktop app.
 - `.github/workflows/release.yml` runs when you push a tag `vX.Y.Z`. The tag must be equal to the version in `Cargo.toml`, `apps/desktop/src-tauri/tauri.conf.json` and `web/package.json`. It publishes a GitHub release with the server binary `hgds-server-linux-x86_64`, the desktop app for Linux and Windows, and `SHA256SUMS`. A manual run of this workflow (Actions tab, "Run workflow") builds everything but publishes nothing.
 
-To make a release: change the version in the three files, run `cargo check` to update `Cargo.lock`, commit, then:
+Every change that adds, changes, removes or fixes something gets a new release. Choose the version from the type of change ([Semantic Versioning](https://semver.org/)):
+
+| Change | Version part | Example |
+|---|---|---|
+| A bug fix only, with no new behavior | patch | 0.3.0 → 0.3.1 |
+| A new feature, or a change to a feature, that keeps the API compatible | minor | 0.3.1 → 0.4.0 |
+| A removal, or a change that breaks the API or the stored data | major (minor while the version is 0.x) | 0.4.0 → 0.5.0, 1.4.0 → 2.0.0 |
+
+To make a release: change the version in the three files and in the `hgds-server` and `hgds-desktop` entries of `Cargo.lock`, commit, then:
 
 ```sh
-git tag -a v0.2.0 -m "HGDS 0.2.0"
-git push origin main v0.2.0
+git tag -a v0.3.0 -m "HGDS 0.3.0"
+git push origin main v0.3.0
 ```
 
 ## License
