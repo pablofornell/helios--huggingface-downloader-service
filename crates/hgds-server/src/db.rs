@@ -1255,6 +1255,20 @@ mod tests {
     }
 
     #[test]
+    fn parquet_count_matches_the_file_names() {
+        let (_dir, db) = open_temp();
+        let mut data = job("j3", "o/data", "/mnt");
+        data.files = vec![
+            file("train/part-0.parquet", 1),
+            file("TEST.PQ", 1),
+            file("notes.parquet.txt", 1),
+            file("pq", 1),
+        ];
+        db.insert_job(&data).unwrap();
+        assert_eq!(db.get_job("j3").unwrap().unwrap().parquet_count, 2);
+    }
+
+    #[test]
     fn job_shape_totals_and_ordering() {
         let (_dir, db) = open_temp();
         db.insert_job(&job("j1", "o/one", "/mnt")).unwrap();
@@ -1267,15 +1281,6 @@ mod tests {
             (40, 0, 2, 0)
         );
         assert_eq!(j.parquet_count, 0);
-        let mut data = job("j3", "o/data", "/mnt");
-        data.files = vec![
-            file("train/part-0.parquet", 1),
-            file("TEST.PQ", 1),
-            file("notes.parquet.txt", 1),
-            file("pq", 1),
-        ];
-        db.insert_job(&data).unwrap();
-        assert_eq!(db.get_job("j3").unwrap().unwrap().parquet_count, 2);
         assert_eq!(j.destination, "/mnt/o/one");
         assert!(j.started_at.is_none() && j.finished_at.is_none() && j.error.is_none());
 
