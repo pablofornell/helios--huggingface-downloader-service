@@ -365,6 +365,8 @@ test('new terms that do not load: nothing can be sent until they do', async ({ p
 
 test('a check in the background never changes the form on the screen', async ({ page }) => {
   await open(page, SOLSTICE, 'access-ready');
+  // The first check must be answered: else the hold below catches it, not the one in the background.
+  await expect(page.getByRole('button', { name: 'Request access' })).toBeVisible();
   await page.context().route('https://huggingface.co/**', (route) => route.fulfill({ body: 'ok' }));
   const other = page.waitForEvent('popup');
   await panel(page).getByRole('link', { name: /Hugging Face/ }).click();
