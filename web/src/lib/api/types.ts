@@ -96,6 +96,8 @@ export interface Job {
   eta_seconds: number | null;
   file_count: number;
   files_done: number;
+  /** Files named *.parquet or *.pq, whatever their state. */
+  parquet_count: number;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;

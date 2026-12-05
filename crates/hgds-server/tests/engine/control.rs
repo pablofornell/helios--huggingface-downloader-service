@@ -506,7 +506,7 @@ async fn event_and_status_shapes_match_the_contract() {
     assert_eq!(
         keys(&v),
         "commit created_at destination done_bytes error eta_seconds file_count files files_done \
-         finished_at id kind model_id revision root speed_bps started_at state total_bytes \
+         finished_at id kind model_id parquet_count revision root speed_bps started_at state total_bytes \
          wait_reason"
     );
     assert_eq!(keys(&v["files"][0]), "done_bytes error path size state");

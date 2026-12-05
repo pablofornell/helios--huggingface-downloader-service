@@ -218,6 +218,9 @@ pub struct JobRow {
     pub done_bytes: i64,
     pub file_count: i64,
     pub files_done: i64,
+    /// Files whose name ends in `.parquet` or `.pq`, whatever their state:
+    /// the Library shows the data preview only when this is above zero.
+    pub parquet_count: i64,
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
@@ -312,7 +315,9 @@ const JOB_SELECT: &str = "
            COALESCE((SELECT SUM(done_bytes) FROM job_files f WHERE f.job_id = j.id), 0),
            (SELECT COUNT(*) FROM job_files f WHERE f.job_id = j.id),
            (SELECT COUNT(*) FROM job_files f WHERE f.job_id = j.id AND f.state IN ('done','skipped')),
-           j.kind
+           j.kind,
+           (SELECT COUNT(*) FROM job_files f
+             WHERE f.job_id = j.id AND (lower(f.path) LIKE '%.parquet' OR lower(f.path) LIKE '%.pq'))
     FROM jobs j";
 
 fn job_from_row(row: &Row<'_>) -> rusqlite::Result<JobRow> {
@@ -344,6 +349,7 @@ fn job_from_row(row: &Row<'_>) -> rusqlite::Result<JobRow> {
         file_count: row.get(15)?,
         files_done: row.get(16)?,
         kind: row.get(17)?,
+        parquet_count: row.get(18)?,
     })
 }
 
@@ -1260,6 +1266,16 @@ mod tests {
             (j.total_bytes, j.done_bytes, j.file_count, j.files_done),
             (40, 0, 2, 0)
         );
+        assert_eq!(j.parquet_count, 0);
+        let mut data = job("j3", "o/data", "/mnt");
+        data.files = vec![
+            file("train/part-0.parquet", 1),
+            file("TEST.PQ", 1),
+            file("notes.parquet.txt", 1),
+            file("pq", 1),
+        ];
+        db.insert_job(&data).unwrap();
+        assert_eq!(db.get_job("j3").unwrap().unwrap().parquet_count, 2);
         assert_eq!(j.destination, "/mnt/o/one");
         assert!(j.started_at.is_none() && j.finished_at.is_none() && j.error.is_none());
 

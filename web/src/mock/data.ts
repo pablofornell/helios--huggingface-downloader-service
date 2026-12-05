@@ -269,6 +269,7 @@ export function makeJob(
     eta_seconds: null,
     file_count: files.length,
     files_done: jobFiles.filter((item) => item.state === 'done').length,
+    parquet_count: jobFiles.filter((item) => /\.(?:parquet|pq)$/i.test(item.path)).length,
     created_at: ago(60 - counter),
     started_at: null,
     finished_at: null,

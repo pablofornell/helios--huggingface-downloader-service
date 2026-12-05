@@ -277,14 +277,29 @@ test('thousands of files: the list is short, search finds one, an empty file say
   await expect(page.getByTestId('schema')).toContainText('timestamp[ns]');
 });
 
+test('only downloads with Parquet files offer a preview', async ({ page }) => {
+  await open(page, '#/library', 'preview');
+  const rows = page.getByTestId('library').getByRole('listitem');
+  for (const name of ['quiz-mini (dataset)', 'fjord/rerank-fjord-m']) {
+    const row = rows.filter({ hasText: name.replace(' (dataset)', '') });
+    await expect(row.getByRole('button', { name: /^Remove/ })).toBeVisible();
+    await expect(row.getByRole('link', { name: /^Preview data of/ })).toHaveCount(0);
+  }
+  await expect(page.getByRole('link', { name: `Preview data of ${MIX}` })).toBeVisible();
+});
+
 test('no Parquet files and a job that is gone', async ({ page }) => {
-  await preview(page, 'quiz-mini (dataset)');
+  // The Library has no link to it, but an old bookmark can still open it.
+  await open(page, '#/library', 'preview');
+  await expect(page.getByTestId('library')).toBeVisible();
+  const id = await page.evaluate(async () => {
+    const { jobs } = (await (await fetch('/api/jobs')).json()) as { jobs: { id: string; model_id: string }[] };
+    return jobs.find((job) => job.model_id === 'quiz-mini')!.id;
+  });
+  await open(page, `#/library/${id}/data`, 'preview');
   await expect(page.getByRole('heading', { name: 'No Parquet files to show' })).toBeVisible();
   await page.getByRole('link', { name: 'Go to the library' }).click();
   await expect(page.getByRole('heading', { name: 'Library', level: 1 })).toBeVisible();
-
-  await page.getByRole('link', { name: 'Preview data of fjord/rerank-fjord-m' }).click();
-  await expect(page.getByRole('heading', { name: 'No Parquet files to show' })).toBeVisible();
 
   await open(page, '#/library/job-999/data', 'preview');
   await expect(page.getByRole('heading', { name: 'This download is not in the list' })).toBeVisible();

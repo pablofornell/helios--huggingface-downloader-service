@@ -61,7 +61,7 @@ Optional `task` (Hub pipeline tag) and `library` (Hub tag, for example `gguf`, `
 `Job`:
 
 ```json
-{"id":"uuid","model_id":"org/name","revision":"main","commit":"40hex","root":"/mnt/models","destination":"/mnt/models/org/name","state":"running","wait_reason":null,"error":null,"total_bytes":100,"done_bytes":40,"speed_bps":1000,"eta_seconds":60,"file_count":2,"files_done":1,"created_at":"...","started_at":null,"finished_at":null}
+{"id":"uuid","model_id":"org/name","revision":"main","commit":"40hex","root":"/mnt/models","destination":"/mnt/models/org/name","state":"running","wait_reason":null,"error":null,"total_bytes":100,"done_bytes":40,"speed_bps":1000,"eta_seconds":60,"file_count":2,"files_done":1,"parquet_count":0,"created_at":"...","started_at":null,"finished_at":null}
 ```
 
 - `state`: `queued|running|paused|done|failed|cancelled`
