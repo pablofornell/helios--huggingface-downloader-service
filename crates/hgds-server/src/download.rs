@@ -20,6 +20,7 @@ use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, HeaderMap, RANGE};
 use rustix::fs::{Advice, AtFlags, Mode, OFlags};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 
 use crate::db::{FileRow, FileState, RepoKind, WaitReason};
 use crate::hub::{HubClient, HubError};
@@ -75,6 +76,8 @@ pub(crate) struct FileJob {
     pub(crate) commit: String,
     pub(crate) file: FileRow,
     pub(crate) live: Arc<LiveFile>,
+    /// Cancelled by a pause, a cancel or a shutdown of the job.
+    pub(crate) stop: CancellationToken,
 }
 
 #[derive(Debug)]
@@ -744,6 +747,7 @@ pub(crate) async fn download_file(job: FileJob) -> Result<FileDone, FileError> {
     let disk = job.storage.open_disk(
         &job.job_id,
         &job.root,
+        &job.stop,
         PartFile {
             storage: job.storage.clone(),
             job_id: job.job_id.clone(),

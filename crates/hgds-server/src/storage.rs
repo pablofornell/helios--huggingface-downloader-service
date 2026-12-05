@@ -21,6 +21,7 @@ use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, Resolve
 use rustix::io::Errno;
 use serde::Serialize;
 use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use crate::api::{ApiError, ErrorCode};
 use crate::db::RepoKind;
@@ -890,15 +891,17 @@ impl Storage {
     // ---- writers ----
 
     /// Starts a storage thread for a job. `state` lives and dies on that thread,
-    /// so that closing its files cannot block anything else.
+    /// so that closing its files cannot block anything else. `stop` (the job's pause,
+    /// cancel or shutdown) ends long calls at once, without waiting for the engine.
     pub(crate) fn open_disk<S: Send + 'static>(
         &self,
         job_id: &str,
         root: &str,
+        stop: &CancellationToken,
         state: S,
     ) -> Result<Disk<S>, StorageError> {
         let (tx, mut rx) = mpsc::channel::<Task<S>>(self.limits().queue_depth.max(1));
-        let ctl = Arc::new(DiskCtl::default());
+        let ctl = Arc::new(DiskCtl::new(stop.clone()));
         let guard = WriterGuard::register(self.clone(), job_id, root, Arc::clone(&ctl));
         let thread_ctl = Arc::clone(&ctl);
         let root = root.to_owned();
@@ -1058,21 +1061,24 @@ pub(crate) struct DiskCtl {
     /// Milliseconds since `start` of the last progress, plus 1; 0 when idle.
     busy: AtomicU64,
     abort: AtomicBool,
+    /// The job no longer wants the work. Set by the user's action itself: the engine,
+    /// which drops the [`Disk`], may come much later (slow database, busy runtime),
+    /// and a call that ends in between must not place a file after a cancel.
+    stop: CancellationToken,
     failed: AtomicBool,
 }
 
-impl Default for DiskCtl {
-    fn default() -> Self {
+impl DiskCtl {
+    fn new(stop: CancellationToken) -> Self {
         Self {
             start: Instant::now(),
             busy: AtomicU64::new(0),
             abort: AtomicBool::new(false),
+            stop,
             failed: AtomicBool::new(false),
         }
     }
-}
 
-impl DiskCtl {
     fn now(&self) -> u64 {
         self.start.elapsed().as_millis() as u64
     }
@@ -1093,7 +1099,7 @@ impl DiskCtl {
     }
 
     fn aborted(&self) -> bool {
-        self.abort.load(Ordering::Relaxed)
+        self.abort.load(Ordering::Relaxed) || self.stop.is_cancelled()
     }
 
     /// Records progress and ends a long operation that nobody wants any more.

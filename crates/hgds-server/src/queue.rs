@@ -1068,7 +1068,7 @@ impl Inner {
     async fn start_check(&self, job: &JobRow, live: &Live) -> Result<Vec<usize>, Outcome> {
         let rows: Vec<FileRow> = live.files.iter().map(|(r, _)| r.clone()).collect();
         let folder = job_folder(&job.root, &job.destination)?.to_owned();
-        let disk = self.storage.open_disk(&job.id, &job.root, ())?;
+        let disk = self.storage.open_disk(&job.id, &job.root, &live.stop, ())?;
         let (storage, root, id) = (self.storage.clone(), job.root.clone(), job.id.clone());
         let found = disk
             .run(move |(), ctl| download::start_check(&storage, ctl, &root, &id, &folder, &rows))
@@ -1119,6 +1119,7 @@ impl Inner {
                     commit: job.commit.clone(),
                     file: row.clone(),
                     live: Arc::clone(file),
+                    stop: live.stop.clone(),
                 };
                 workers.spawn(async move { (i, download::download_file(file_job).await) });
             }

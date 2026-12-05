@@ -697,8 +697,33 @@ async fn cancel_during_a_hung_sync_does_not_place_the_file_later() {
     eventually("sync hangs", || faults.waiting() > 0).await;
     e.queue.cancel(&id).unwrap();
     e.faults.release();
+    // The engine runs on this thread: it cannot react while the storage goes on. The
+    // storage thread must stop by itself, before the file is moved into place.
+    std::thread::sleep(Duration::from_millis(300));
     eventually("temp folder removed", || !e.temp_dir(&id).exists()).await;
     assert!(!e.final_path("f.bin").exists());
+}
+
+#[tokio::test]
+async fn pause_during_a_hung_sync_places_the_file_only_after_resume() {
+    let files = [file("f.bin", data(20_000, 1), true)];
+    let e = Engine::start(&files).await;
+    e.faults.hang(FsOp::Sync);
+    let id = e.create().await;
+    let faults = e.faults.clone();
+    eventually("sync hangs", || faults.waiting() > 0).await;
+    e.queue.pause(&id).unwrap();
+    e.faults.release();
+    std::thread::sleep(Duration::from_millis(300));
+    e.wait(&id, JobState::Paused).await;
+    assert!(!e.final_path("f.bin").exists());
+    assert_eq!(e.part_len(&id, "f.bin"), 20_000);
+    let asked = e.net.all_cdn_seen().len();
+    e.queue.resume(&id).unwrap();
+    e.wait(&id, JobState::Done).await;
+    e.assert_files(&files);
+    // The complete part was kept: nothing was downloaded again.
+    assert_eq!(e.net.all_cdn_seen().len(), asked);
 }
 
 #[tokio::test]
