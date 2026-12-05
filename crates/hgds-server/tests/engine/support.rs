@@ -85,6 +85,8 @@ struct NetState {
     /// The Hub claims this commit, whatever was asked for.
     claimed_commit: Option<String>,
     info_seen: Vec<String>,
+    /// Info answers wait this long, after they are counted in `info_seen`.
+    info_delay: Option<Duration>,
     once: HashMap<String, VecDeque<Reply>>,
     always: HashMap<String, Reply>,
     hub_once: HashMap<String, VecDeque<Reply>>,
@@ -198,6 +200,10 @@ impl Net {
     /// The Hub answers every info request with this commit hash.
     pub fn claim_commit(&self, commit: &str) {
         self.state.lock().unwrap().claimed_commit = Some(commit.to_owned());
+    }
+
+    pub fn set_info_delay(&self, delay: Option<Duration>) {
+        self.state.lock().unwrap().info_delay = delay;
     }
 
     /// The revisions of all info requests, in order.
@@ -376,8 +382,15 @@ async fn hub_handler(
     let rest = rest.or_else(|| path.strip_prefix("/api/").filter(is_dataset));
     if let Some((key, revision)) = rest.and_then(|r| r.split_once("/revision/")) {
         let id = key.strip_prefix("datasets/").unwrap_or(key);
-        let mut state = net.state.lock().unwrap();
-        state.info_seen.push(revision.to_owned());
+        let delay = {
+            let mut state = net.state.lock().unwrap();
+            state.info_seen.push(revision.to_owned());
+            state.info_delay
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let state = net.state.lock().unwrap();
         let Some((commit, files)) = state.at(key, revision) else {
             return StatusCode::NOT_FOUND.into_response();
         };

@@ -129,6 +129,17 @@ export interface Settings {
   hf_user?: string | null;
   allowed_roots: string[];
   version: string;
+  /** Where datasets go. `null`: `<download_path>/datasets`. Missing in the answer of an older server. */
+  datasets_path?: string | null;
+  /** Downloaded dataset folders that are not in `datasets_path` and can be moved there. 0 without `datasets_path`. */
+  datasets_elsewhere?: number;
+}
+
+/** The answer to `POST /storage/move-datasets`. */
+export interface MoveDatasetsResult {
+  moved: number;
+  skipped: number;
+  failed: { model_id: string; message: string }[];
 }
 
 export interface StorageTest {

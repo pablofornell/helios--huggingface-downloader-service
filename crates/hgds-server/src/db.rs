@@ -27,6 +27,7 @@ use time::format_description::well_known::Rfc3339;
 pub const DEFAULT_PARALLEL_FILES: u32 = 3;
 
 const KEY_DOWNLOAD_PATH: &str = "download_path";
+const KEY_DATASETS_PATH: &str = "datasets_path";
 const KEY_PARALLEL_FILES: &str = "parallel_files";
 const KEY_ACCESS_PROFILE: &str = "access_profile";
 
@@ -256,6 +257,18 @@ pub struct NewFile {
     pub sha256: Option<String>,
 }
 
+/// The folder of some finished dataset jobs, outside the dataset folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatasetFolder {
+    pub model_id: String,
+    pub root: String,
+    pub destination: String,
+    /// The done and cancelled jobs in it, oldest first.
+    pub jobs: Vec<String>,
+    /// An unfinished job uses this folder or the one it would move to.
+    pub blocked: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewJob {
     pub id: String,
@@ -452,10 +465,17 @@ impl Db {
         self.put_setting(KEY_DOWNLOAD_PATH, path)
     }
 
-    /// Saves the given settings in one transaction: all or none.
+    /// The folder for new dataset jobs; `None` means `<download_path>/datasets`.
+    pub fn datasets_path(&self) -> Result<Option<String>, DbError> {
+        self.get_setting(KEY_DATASETS_PATH)
+    }
+
+    /// Saves the given settings in one transaction: all or none. `datasets_path`
+    /// `Some(None)` removes the dataset folder.
     pub fn set_settings(
         &self,
         download_path: Option<&str>,
+        datasets_path: Option<Option<&str>>,
         parallel_files: Option<u32>,
     ) -> Result<(), DbError> {
         let mut conn = self.lock();
@@ -464,6 +484,15 @@ impl Db {
                    ON CONFLICT (key) DO UPDATE SET value = excluded.value";
         if let Some(path) = download_path {
             tx.execute(sql, params![KEY_DOWNLOAD_PATH, path])?;
+        }
+        match datasets_path {
+            None => {}
+            Some(Some(path)) => {
+                tx.execute(sql, params![KEY_DATASETS_PATH, path])?;
+            }
+            Some(None) => {
+                tx.execute("DELETE FROM settings WHERE key = ?1", [KEY_DATASETS_PATH])?;
+            }
         }
         if let Some(n) = parallel_files {
             tx.execute(sql, params![KEY_PARALLEL_FILES, n.to_string()])?;
@@ -796,6 +825,131 @@ impl Db {
         }
         tx.commit()?;
         Ok(true)
+    }
+
+    /// The folders of finished (done or cancelled) dataset jobs whose root is not
+    /// `datasets_path`, one entry per root and destination, in the order of the
+    /// destinations. `blocked` when an unfinished job uses the folder, or the folder
+    /// it would move to (`<datasets_path>/<id>`).
+    pub fn dataset_folders(&self, datasets_path: &str) -> Result<Vec<DatasetFolder>, DbError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT j.model_id, j.root, j.destination, j.id,
+                    EXISTS (SELECT 1 FROM jobs u
+                            WHERE u.state IN ('queued','running','paused','failed')
+                              AND (u.destination = j.destination OR u.destination = ?2 || j.model_id))
+             FROM jobs j
+             WHERE j.kind = 'dataset' AND j.state IN ('done','cancelled') AND j.root <> ?1
+             ORDER BY j.destination, j.root, j.seq",
+        )?;
+        let target = format!("{}/", datasets_path.trim_end_matches('/'));
+        let rows = stmt.query_map(params![datasets_path, target], |r| {
+            Ok((
+                DatasetFolder {
+                    model_id: r.get(0)?,
+                    root: r.get(1)?,
+                    destination: r.get(2)?,
+                    jobs: Vec::new(),
+                    blocked: r.get(4)?,
+                },
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut folders: Vec<DatasetFolder> = Vec::new();
+        for row in rows {
+            let (folder, job) = row?;
+            match folders.last_mut() {
+                Some(last)
+                    if last.root == folder.root && last.destination == folder.destination =>
+                {
+                    last.jobs.push(job);
+                }
+                _ => folders.push(DatasetFolder {
+                    jobs: vec![job],
+                    ..folder
+                }),
+            }
+        }
+        Ok(folders)
+    }
+
+    /// Whether a model job has one of these roots.
+    pub fn model_root_in(&self, roots: &[String]) -> Result<bool, DbError> {
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = 'model' AND root = ?1)")?;
+        for root in roots {
+            if stmt.query_row([root], |r| r.get::<_, bool>(0))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a dataset job in one of these roots was made with a dataset folder:
+    /// its folder is `<root>/<id>`, without `datasets`, as a model's would be.
+    pub fn own_dataset_root_in(&self, roots: &[String]) -> Result<bool, DbError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT root, destination, model_id FROM jobs WHERE kind = 'dataset' AND root = ?1",
+        )?;
+        for root in roots {
+            let rows = stmt.query_map([root], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (root, destination, id) = row?;
+                if destination == format!("{}/{id}", root.trim_end_matches('/')) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether an unfinished job (queued, running, paused or failed) uses one of these folders.
+    pub fn unfinished_at(&self, destinations: &[&str]) -> Result<bool, DbError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE destination = ?1
+                            AND state IN ('queued','running','paused','failed'))",
+        )?;
+        for d in destinations {
+            if stmt.query_row([d], |r| r.get::<_, bool>(0))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Gives the done and cancelled dataset jobs in one folder a new root and
+    /// destination, in one transaction. Returns their ids.
+    pub fn move_dataset_jobs(
+        &self,
+        (root, destination): (&str, &str),
+        (new_root, new_destination): (&str, &str),
+    ) -> Result<Vec<String>, DbError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let ids = {
+            let mut stmt = tx.prepare(
+                "UPDATE jobs SET root = ?3, destination = ?4
+                 WHERE kind = 'dataset' AND root = ?1 AND destination = ?2
+                   AND state IN ('done','cancelled')
+                 RETURNING id",
+            )?;
+            let rows = stmt
+                .query_map(params![root, destination, new_root, new_destination], |r| {
+                    r.get(0)
+                })?;
+            rows.collect::<Result<Vec<String>, _>>()?
+        };
+        tx.commit()?;
+        Ok(ids)
     }
 
     /// Temporary folders to remove, as `(job id, root)`.

@@ -25,7 +25,7 @@ use crate::db::{FileRow, FileState, RepoKind, WaitReason};
 use crate::hub::{HubClient, HubError};
 use crate::storage::{
     Disk, DiskCtl, FILE_FLAGS, FsOp, IoContext, RootDir, Storage, StorageError, TEMP_DIR,
-    is_regular, lock, open_dir, repo_dirs, split_path, stat_in,
+    is_regular, lock, open_dir, split_path, stat_in,
 };
 
 const HASH_BUFFER: usize = 1024 * 1024;
@@ -68,6 +68,8 @@ pub(crate) struct FileJob {
     pub(crate) hub: HubClient,
     pub(crate) job_id: String,
     pub(crate) root: String,
+    /// The folder of the job below the root (see [`crate::storage::job_folder`]).
+    pub(crate) folder: String,
     pub(crate) kind: RepoKind,
     pub(crate) model_id: String,
     pub(crate) commit: String,
@@ -175,12 +177,13 @@ pub(crate) enum Found {
 }
 
 /// Looks at all files of a job and checks the free space for what is missing.
+/// `folder` is the folder of the job below the root.
 pub(crate) fn start_check(
     storage: &Storage,
     ctl: &DiskCtl,
     root_path: &str,
     job_id: &str,
-    (kind, model_id): (RepoKind, &str),
+    folder: &str,
     files: &[FileRow],
 ) -> Result<Vec<Found>, StorageError> {
     let root = storage.open_root(root_path)?;
@@ -190,7 +193,7 @@ pub(crate) fn start_check(
         ctl.check()?;
         let size = file_size(file);
         let (dirs, name) = split_path(&file.path);
-        let final_size = size_in(&root, repo_dirs(kind, model_id).chain(dirs), name)?;
+        let final_size = size_in(&root, folder.split('/').chain(dirs), name)?;
         let (dirs, _) = split_path(&file.path);
         let part_size = size_in(&root, temp_dirs(job_id, dirs), &format!("{name}.part"))?;
         let f = match (final_size, part_size) {
@@ -258,8 +261,8 @@ struct PartFile {
     storage: Storage,
     job_id: String,
     root_path: String,
-    kind: RepoKind,
-    model_id: String,
+    /// The folder of the job below the root.
+    folder: String,
     file: FileRow,
     live: Arc<LiveFile>,
     part: Option<Part>,
@@ -279,7 +282,7 @@ impl PartFile {
 
     /// The folder where the finished file belongs, below the root.
     fn final_dirs(&self) -> impl Iterator<Item = &str> {
-        repo_dirs(self.kind, &self.model_id).chain(split_path(&self.file.path).0)
+        self.folder.split('/').chain(split_path(&self.file.path).0)
     }
 
     fn part(&mut self) -> Result<&mut Part, StorageError> {
@@ -745,8 +748,7 @@ pub(crate) async fn download_file(job: FileJob) -> Result<FileDone, FileError> {
             storage: job.storage.clone(),
             job_id: job.job_id.clone(),
             root_path: job.root.clone(),
-            kind: job.kind,
-            model_id: job.model_id.clone(),
+            folder: job.folder.clone(),
             file: job.file.clone(),
             live: Arc::clone(&job.live),
             part: None,

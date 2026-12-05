@@ -90,3 +90,97 @@ async fn a_selection_of_5000_files_fits_in_one_request() {
     let resp = api.post(&format!("/api/jobs/{id}/cancel"), json!({})).await;
     assert_eq!(resp.status(), 200);
 }
+
+#[tokio::test]
+async fn with_a_dataset_folder_datasets_go_there_and_models_stay() {
+    let api = Api::start().await;
+    let root = api.ready().await;
+    let datasets = api.dir.path().join("Datasets");
+    std::fs::create_dir(&datasets).unwrap();
+    std::fs::write(datasets.join(".hgds-root"), "x").unwrap();
+    let datasets = datasets.to_str().unwrap().to_owned();
+    let resp = api
+        .put("/api/settings", json!({"datasets_path": datasets}))
+        .await;
+    assert_eq!(resp.status(), 200);
+    api.net.set_model(
+        &format!("datasets/{MODEL}"),
+        &[file("d.bin", data(9000, 7), true)],
+    );
+    api.net
+        .set_model("datasets/squad", &[file("a/b.txt", data(40, 8), false)]);
+
+    let body = json!({"kind": "dataset", "model_id": MODEL});
+    let (status, created) = status_json(api.post("/api/jobs", body).await).await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["root"], datasets);
+    assert_eq!(created["destination"], format!("{datasets}/{MODEL}"));
+    let body = json!({"kind": "dataset", "model_id": "squad"});
+    let (_, squad) = status_json(api.post("/api/jobs", body).await).await;
+    assert_eq!(squad["destination"], format!("{datasets}/squad"));
+    let model = api.create_job(MODEL).await;
+    for id in [&created["id"], &squad["id"]] {
+        api.wait_state(id.as_str().unwrap(), "done").await;
+    }
+    let done = api.wait_state(&model, "done").await;
+    assert_eq!(
+        (&done["root"], &done["destination"]),
+        (&json!(root), &json!(format!("{root}/{MODEL}")))
+    );
+
+    let read = |p: String| std::fs::read(p).unwrap();
+    assert!(read(format!("{datasets}/{MODEL}/d.bin")) == data(9000, 7));
+    assert!(read(format!("{datasets}/squad/a/b.txt")) == data(40, 8));
+    assert!(
+        std::path::Path::new(&root)
+            .join(MODEL)
+            .join("big.bin")
+            .is_file()
+    );
+    assert!(!std::path::Path::new(&root).join("datasets").exists());
+    assert!(!std::path::Path::new(&datasets).join("datasets").exists());
+
+    // The same dataset once more: the folder is compared, so this is a new job.
+    let body = json!({"kind": "dataset", "model_id": MODEL});
+    let resp = api.put("/api/settings", json!({"datasets_path": ""})).await;
+    assert_eq!(resp.status(), 200);
+    let (status, old_place) = status_json(api.post("/api/jobs", body).await).await;
+    assert_eq!(status, 201, "{old_place}");
+    assert_eq!(old_place["destination"], format!("{root}/datasets/{MODEL}"));
+}
+
+#[tokio::test]
+async fn a_job_takes_the_folder_settings_of_when_it_is_saved() {
+    let api = Api::start().await;
+    let root = api.ready().await;
+    let datasets = api.dir.path().join("Datasets");
+    std::fs::create_dir(&datasets).unwrap();
+    std::fs::write(datasets.join(".hgds-root"), "x").unwrap();
+    let resp = api
+        .put("/api/settings", json!({"datasets_path": datasets}))
+        .await;
+    assert_eq!(resp.status(), 200);
+    api.net.set_model(&format!("datasets/{MODEL}"), &one_file());
+    // The Hub is slow; the dataset folder goes away in the meantime.
+    api.net
+        .set_info_delay(Some(std::time::Duration::from_millis(300)));
+    let seen = api.net.info_seen().len();
+    let request = api
+        .client
+        .post(api.url("/api/jobs"))
+        .header("cookie", &api.cookie)
+        .json(&json!({"kind": "dataset", "model_id": MODEL}));
+    let creating = tokio::spawn(request.send());
+    crate::api_app::eventually_async("the Hub is asked", || async {
+        api.net.info_seen().len() > seen
+    })
+    .await;
+    let resp = api.put("/api/settings", json!({"datasets_path": ""})).await;
+    assert_eq!(resp.status(), 200);
+    let (status, job) = status_json(creating.await.unwrap().unwrap()).await;
+    assert_eq!(status, 201, "{job}");
+    assert_eq!(
+        (&job["root"], &job["destination"]),
+        (&json!(root), &json!(format!("{root}/datasets/{MODEL}")))
+    );
+}

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, ResolveFlags, Stat};
+use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat};
 use rustix::io::Errno;
 use serde::Serialize;
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -112,6 +112,9 @@ pub enum FsOp {
     /// Sync of the model folder after a file was moved there.
     SyncDir,
     Remove,
+    /// Asks whether a rename can refuse to replace a folder. An error makes the
+    /// move work as on a file system without that flag (NFS).
+    NoReplace,
 }
 
 /// Runs on the storage thread before the call. May block; an error replaces the call.
@@ -222,6 +225,31 @@ pub(crate) fn repo_dirs(kind: RepoKind, id: &str) -> impl Iterator<Item = &str> 
     kind.folder().into_iter().chain(id.split('/'))
 }
 
+/// The names that HGDS keeps for itself in a root.
+fn is_reserved(name: &str) -> bool {
+    name.eq_ignore_ascii_case(TEMP_DIR) || name.eq_ignore_ascii_case(MARKER)
+}
+
+/// The folder of a job below its root: `destination` without `root`. Everything a job
+/// reads or writes below the root goes through this, so that a job keeps its folder,
+/// whatever the settings say now. Fails when `destination` is not below `root`.
+pub(crate) fn job_folder<'a>(root: &str, destination: &'a str) -> Result<&'a str, StorageError> {
+    let bad = || {
+        StorageError::InvalidPath(format!(
+            "The folder {destination:?} of the job is not below {root:?}."
+        ))
+    };
+    let folder = destination
+        .strip_prefix(root.trim_end_matches('/'))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .ok_or_else(bad)?;
+    check_repo_path(folder).map_err(|_| bad())?;
+    if folder.split('/').any(is_reserved) {
+        return Err(bad());
+    }
+    Ok(folder)
+}
+
 /// Checks a path from a repository (or the folder of one) that will be created below the root.
 /// Backslashes are refused: they are separators on SMB servers.
 pub fn check_repo_path(path: &str) -> Result<(), StorageError> {
@@ -232,8 +260,7 @@ pub fn check_repo_path(path: &str) -> Result<(), StorageError> {
     let mut count = 0;
     for (i, s) in path.split('/').enumerate() {
         count = i + 1;
-        let reserved =
-            i == 0 && (s.eq_ignore_ascii_case(TEMP_DIR) || s.eq_ignore_ascii_case(MARKER));
+        let reserved = i == 0 && is_reserved(s);
         if s.is_empty() || s == "." || s == ".." || s.len() > MAX_SEGMENT || reserved {
             return Err(bad());
         }
@@ -328,6 +355,8 @@ fn remove_tree(dir: &OwnedFd, name: &std::ffi::CStr) -> io::Result<()> {
 pub(crate) struct RootDir {
     pub(crate) fd: OwnedFd,
     id: (u64, u64),
+    /// The path without symlinks.
+    real: PathBuf,
     /// Not later than the check of the marker.
     pub(crate) checked: Instant,
 }
@@ -463,6 +492,7 @@ impl Storage {
         Ok(RootDir {
             fd,
             id: (stat.st_dev, stat.st_ino),
+            real,
             checked,
         })
     }
@@ -690,6 +720,15 @@ impl Storage {
         Ok(root)
     }
 
+    /// The path of an allowed folder without symlinks. Needs no marker.
+    pub async fn real_path(&self, root: &str) -> Result<PathBuf, StorageError> {
+        let path = root.to_owned();
+        self.bounded(root.to_owned(), move |s, _| {
+            Ok(s.open_unmarked(&path)?.real)
+        })
+        .await
+    }
+
     /// Looks at a folder and runs a write test in it.
     pub async fn test(&self, raw: &str) -> Result<StorageTest, StorageError> {
         let path = normalize_root(raw)?;
@@ -734,6 +773,118 @@ impl Storage {
                 .during("Cannot remove the temporary folder")
         })
         .await
+    }
+
+    /// Moves the folder `from` below the root `from_root` to `to` below `to_root`, with
+    /// one rename. Both roots must have their marker. `to` must not exist yet, unless
+    /// `from` is gone: then an earlier move (or the user) did it, and that counts.
+    pub(crate) async fn move_folder(
+        &self,
+        from_root: &str,
+        from: &str,
+        to_root: &str,
+        to: &str,
+    ) -> Result<Moved, StorageError> {
+        let paths = [from_root, from, to_root, to].map(str::to_owned);
+        self.bounded(format!("move\0{from_root}"), move |s, gone| {
+            let [from_root, from, to_root, to] = &paths;
+            s.move_blocking((from_root, from), (to_root, to), gone)
+        })
+        .await
+    }
+
+    fn move_blocking(
+        &self,
+        (from_root, from): (&str, &str),
+        (to_root, to): (&str, &str),
+        abandoned: &AtomicBool,
+    ) -> Result<Moved, StorageError> {
+        const WHAT: &str = "Cannot move the folder";
+        check_repo_path(from)?;
+        check_repo_path(to)?;
+        let source_root = self.open_root(from_root)?;
+        let target_root = self.open_root(to_root)?;
+        let (from_dirs, from_name) = split_path(from);
+        let (_, to_name) = split_path(to);
+        let source_dir = open_dir(&source_root.fd, from_dirs, false).during(WHAT)?;
+        let source = match &source_dir {
+            Some(dir) => stat_in(dir, from_name).during(WHAT)?,
+            None => None,
+        };
+        let target_dir = open_dir(&target_root.fd, split_path(to).0, false).during(WHAT)?;
+        let target = match &target_dir {
+            Some(dir) => stat_in(dir, to_name).during(WHAT)?,
+            None => None,
+        };
+        let not_a_folder = |path: &str| {
+            StorageError::InvalidPath(format!("{path:?} is not a folder (or it is a link)."))
+        };
+        let (source_dir, source) = match (source_dir.zip(source), target) {
+            (Some(_), Some(_)) => return Err(exists(to, to_root)),
+            (None, Some(t)) if is_dir(&t) => return Ok(Moved::AlreadyThere),
+            (None, Some(_)) => return Err(not_a_folder(to)),
+            (None, None) => return Ok(Moved::Nothing),
+            (Some(found), None) => found,
+        };
+        if !is_dir(&source) {
+            return Err(not_a_folder(from));
+        }
+        // A rename into itself fails with the same error as a missing flag: never try it.
+        if target_root
+            .real
+            .join(to)
+            .starts_with(source_root.real.join(from))
+        {
+            return Err(StorageError::InvalidPath(format!(
+                "The dataset folder is inside the folder {from:?} of {from_root:?}."
+            )));
+        }
+        if source_root.id.0 != target_root.id.0 {
+            return Err(different_file_systems());
+        }
+
+        self.may_write(from_root, abandoned)?;
+        self.may_write(to_root, abandoned)?;
+        // Made here, so it goes away again when the move fails.
+        let made = target_dir.is_none();
+        let renamed = (|| {
+            let target_dir = open_dir(&target_root.fd, split_path(to).0, true)
+                .during(WHAT)?
+                .ok_or_else(|| StorageError::Unavailable("The new folder is gone.".to_owned()))?;
+            // A test hook fails or hangs here as the rename itself would.
+            let hooked = self.hook(FsOp::Rename, from);
+            let flag = self.hook(FsOp::NoReplace, to).is_ok();
+            // The last look before the rename: the caller may have given up while it hung.
+            self.may_write(from_root, abandoned)?;
+            self.may_write(to_root, abandoned)?;
+            let renamed = hooked
+                .map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))
+                .and_then(|()| rename_new(&source_dir, from_name, &target_dir, to_name, flag));
+            match renamed {
+                Ok(()) => Ok(target_dir),
+                Err(Errno::XDEV) => Err(different_file_systems()),
+                Err(Errno::EXIST | Errno::NOTEMPTY) => Err(exists(to, to_root)),
+                Err(e) => Err(e).during(WHAT),
+            }
+        })();
+        let target_dir = match renamed {
+            Ok(dir) => dir,
+            Err(e) => {
+                if made {
+                    remove_empty_dirs(&target_root, to);
+                }
+                return Err(e);
+            }
+        };
+        // Until both are synced the rename may still be lost. An error here leaves the
+        // database as it is: the next move finds the folder in its new place.
+        rustix::fs::fsync(&target_dir).during(WHAT)?;
+        rustix::fs::fsync(&source_dir).during(WHAT)?;
+        // The folders that held only this one, such as `datasets`. A job that is about
+        // to create its folder in one of them at this moment fails to, and tries again
+        // like after any storage error.
+        remove_empty_dirs(&source_root, from);
+        Ok(Moved::Renamed)
     }
 
     // ---- writers ----
@@ -793,6 +944,67 @@ impl Storage {
         lock(&self.inner.writers)
             .values()
             .any(|w| w.job_id == job_id)
+    }
+}
+
+/// What [`Storage::move_folder`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Moved {
+    Renamed,
+    /// The folder was already in its new place.
+    AlreadyThere,
+    /// Neither folder is there: the jobs never placed a file.
+    Nothing,
+}
+
+fn exists(to: &str, to_root: &str) -> StorageError {
+    StorageError::Failed(format!("The folder {to:?} already exists in {to_root:?}."))
+}
+
+fn is_dir(stat: &Stat) -> bool {
+    FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+}
+
+fn different_file_systems() -> StorageError {
+    StorageError::Failed("The folders are on different file systems. Move it by hand.".to_owned())
+}
+
+/// Renames without replacing what is at the new name. Without `flag`, or where the
+/// flag is not supported (NFS), it looks first, which leaves a short race with an
+/// empty folder. The caller makes sure that `new` is not inside `old`: then `INVAL`
+/// can only mean the flag.
+fn rename_new(
+    old_dir: &OwnedFd,
+    old: &str,
+    new_dir: &OwnedFd,
+    new: &str,
+    flag: bool,
+) -> Result<(), Errno> {
+    if flag {
+        match rustix::fs::renameat_with(old_dir, old, new_dir, new, RenameFlags::NOREPLACE) {
+            Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {}
+            other => return other,
+        }
+    }
+    match rustix::fs::statat(new_dir, new, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Err(Errno::EXIST),
+        Err(Errno::NOENT) => rustix::fs::renameat(old_dir, old, new_dir, new),
+        Err(e) => Err(e),
+    }
+}
+
+/// Removes the parent folders of `path` below the root that are empty, deepest
+/// first. Stops at the first that is not empty. Errors are ignored.
+fn remove_empty_dirs(root: &RootDir, path: &str) {
+    let dirs: Vec<&str> = split_path(path).0.collect();
+    for end in (1..=dirs.len()).rev() {
+        let Ok(Some(parent)) = open_dir(&root.fd, dirs[..end - 1].iter().copied(), false) else {
+            return;
+        };
+        if rustix::fs::unlinkat(&parent, dirs[end - 1], AtFlags::REMOVEDIR).is_err() {
+            return;
+        }
+        let _ = rustix::fs::fsync(&parent);
     }
 }
 
@@ -993,6 +1205,42 @@ mod tests {
         assert_eq!(dirs(RepoKind::Model, "gpt2"), "gpt2");
         assert_eq!(dirs(RepoKind::Dataset, "org/name"), "datasets/org/name");
         assert_eq!(dirs(RepoKind::Dataset, "squad"), "datasets/squad");
+    }
+
+    #[test]
+    fn job_folders() {
+        for (root, destination, folder) in [
+            ("/mnt/m", "/mnt/m/org/name", "org/name"),
+            ("/mnt/m", "/mnt/m/datasets/org/name", "datasets/org/name"),
+            ("/mnt/m", "/mnt/m/datasets/squad", "datasets/squad"),
+            ("/mnt/d", "/mnt/d/squad", "squad"),
+            ("/", "/org/name", "org/name"),
+        ] {
+            assert_eq!(job_folder(root, destination).unwrap(), folder);
+        }
+        for (root, destination) in [
+            ("/mnt/m", "/mnt/m"),
+            ("/mnt/m", "/mnt/m/"),
+            ("/mnt/m", "/mnt/mx/org"),
+            ("/mnt/m", "/mnt/other/org/name"),
+            ("/mnt/m", "/mnt/m/../x"),
+            ("/mnt/m", "/mnt/m/org/../../x"),
+            ("/mnt/m", "/mnt/m/./org"),
+            ("/mnt/m", "/mnt/m//org"),
+            ("/mnt/m", "/mnt/m/.hgds/x"),
+            ("/mnt/m", "/mnt/m/org/.HGDS"),
+            ("/mnt/m", "/mnt/m/org/.hgds-root"),
+            ("/mnt/m", "/mnt/m/a\\b"),
+            ("/mnt/m", ""),
+        ] {
+            assert!(
+                matches!(
+                    job_folder(root, destination),
+                    Err(StorageError::InvalidPath(_))
+                ),
+                "{destination:?}"
+            );
+        }
     }
 
     #[test]

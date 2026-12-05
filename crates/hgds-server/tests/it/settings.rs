@@ -47,6 +47,8 @@ async fn read_the_settings() {
         keys(&body),
         BTreeSet::from([
             "allowed_roots",
+            "datasets_elsewhere",
+            "datasets_path",
             "download_path",
             "hf_token_set",
             "hf_token_source",
@@ -56,6 +58,8 @@ async fn read_the_settings() {
         ])
     );
     assert_eq!(body["download_path"], Value::Null);
+    assert_eq!(body["datasets_path"], Value::Null);
+    assert_eq!(body["datasets_elsewhere"], 0);
     assert_eq!(body["parallel_files"], 3);
     assert_eq!(body["hf_token_set"], true);
     assert_eq!(body["hf_token_source"], "env");
@@ -441,4 +445,223 @@ async fn a_storage_that_does_not_answer_is_503_and_changes_nothing() {
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
     api.faults.release();
     assert_eq!(settings(&api).await, before);
+}
+
+/// An initialized folder below the allowed root.
+fn folder(api: &Api, name: &str) -> String {
+    let path = api.dir.path().join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(path.join(".hgds-root"), "x").unwrap();
+    path.to_str().unwrap().trim_end_matches('/').to_owned()
+}
+
+#[tokio::test]
+async fn the_dataset_folder_is_set_checked_and_cleared() {
+    let api = Api::start().await;
+    let root = api.ready().await;
+    let datasets = folder(&api, "Datasets");
+
+    // Saved normalized, next to the other settings.
+    let body = json!({"datasets_path": format!("{datasets}/./"), "parallel_files": 2});
+    let (status, body) = status_json(api.put("/api/settings", body).await).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        (
+            &body["datasets_path"],
+            &body["download_path"],
+            &body["parallel_files"]
+        ),
+        (&json!(datasets), &json!(root), &json!(2))
+    );
+    assert_eq!(body["datasets_elsewhere"], 0);
+    assert_eq!(settings(&api).await, body);
+    // Absent keeps it.
+    let (_, body) = status_json(api.put("/api/settings", json!({"parallel_files": 3})).await).await;
+    assert_eq!(body["datasets_path"], datasets);
+
+    // The same checks as the download folder.
+    let uninitialized = api.dir.path().join("plain");
+    std::fs::create_dir(&uninitialized).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    for (path, status, code) in [
+        (json!("relative"), 400, "invalid_path"),
+        (json!("/a/../b"), 400, "invalid_path"),
+        (json!(uninitialized), 409, "not_initialized"),
+        (json!(outside.path()), 400, "path_not_allowed"),
+        (json!(42), 400, "invalid_request"),
+    ] {
+        let resp = api
+            .put("/api/settings", json!({"datasets_path": path}))
+            .await;
+        expect_error(resp, status, code).await;
+    }
+
+    // Empty removes it: datasets go below the download folder again.
+    let (status, body) =
+        status_json(api.put("/api/settings", json!({"datasets_path": ""})).await).await;
+    assert_eq!((status, &body["datasets_path"]), (200, &Value::Null));
+    assert_eq!(body["download_path"], root);
+    // Also when there is none.
+    let (status, _) =
+        status_json(api.put("/api/settings", json!({"datasets_path": ""})).await).await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn the_dataset_folder_and_the_download_folder_stay_apart() {
+    let api = Api::start().await;
+    let root = api.ready().await;
+    let inside = folder(&api, "models/sub");
+    let parent = folder(&api, "");
+    let datasets = folder(&api, "Datasets");
+    let below_datasets = folder(&api, "Datasets/inner");
+    let other = folder(&api, "other");
+    let before = settings(&api).await;
+
+    // Against the saved download folder.
+    for path in [&root, &inside, &parent, &format!("{root}/")] {
+        let resp = api
+            .put("/api/settings", json!({"datasets_path": path}))
+            .await;
+        expect_error(resp, 400, "invalid_request").await;
+    }
+    // Both in one request, also with a good number: nothing is saved.
+    for body in [
+        json!({"download_path": other, "datasets_path": other, "parallel_files": 5}),
+        json!({"download_path": datasets, "datasets_path": below_datasets}),
+        json!({"download_path": below_datasets, "datasets_path": datasets}),
+    ] {
+        expect_error(api.put("/api/settings", body).await, 400, "invalid_request").await;
+    }
+    assert_eq!(settings(&api).await, before);
+
+    // Against the saved dataset folder.
+    let resp = api
+        .put("/api/settings", json!({"datasets_path": datasets}))
+        .await;
+    assert_eq!(resp.status(), 200);
+    let saved = settings(&api).await;
+    for path in [&datasets, &below_datasets, &parent] {
+        let resp = api
+            .put("/api/settings", json!({"download_path": path}))
+            .await;
+        expect_error(resp, 400, "invalid_request").await;
+    }
+    assert_eq!(settings(&api).await, saved);
+    // A name that only starts the same is another folder.
+    let similar = folder(&api, "Datasets2");
+    let resp = api
+        .put("/api/settings", json!({"download_path": similar}))
+        .await;
+    assert_eq!(resp.status(), 200);
+    // Both change at once, to folders that are apart.
+    let body = json!({"download_path": below_datasets, "datasets_path": other});
+    let (status, body) = status_json(api.put("/api/settings", body).await).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        (&body["download_path"], &body["datasets_path"]),
+        (&json!(below_datasets), &json!(other))
+    );
+    // Clearing it lifts the rule: datasets go below the download folder again.
+    let body = json!({"download_path": parent, "datasets_path": ""});
+    let (status, body) = status_json(api.put("/api/settings", body).await).await;
+    assert_eq!((status, &body["download_path"]), (200, &json!(parent)));
+}
+
+#[tokio::test]
+async fn a_link_is_no_way_around_the_folders_rule() {
+    use std::os::unix::fs::symlink;
+    let api = Api::start().await;
+    let root = api.ready().await;
+    let inside = folder(&api, "models/sub");
+    let alias = api.dir.path().join("alias");
+    symlink(&root, &alias).unwrap();
+    let alias_inside = api.dir.path().join("alias-inside");
+    symlink(&inside, &alias_inside).unwrap();
+    for path in [&alias, &alias_inside] {
+        let resp = api
+            .put("/api/settings", json!({"datasets_path": path}))
+            .await;
+        expect_error(resp, 400, "invalid_request").await;
+    }
+    // The other way round: a download folder whose link leads into the dataset folder.
+    let datasets = folder(&api, "Datasets");
+    let below = folder(&api, "Datasets/inner");
+    let resp = api
+        .put("/api/settings", json!({"datasets_path": datasets}))
+        .await;
+    assert_eq!(resp.status(), 200);
+    let link = api.dir.path().join("link");
+    symlink(&below, &link).unwrap();
+    let resp = api
+        .put("/api/settings", json!({"download_path": link}))
+        .await;
+    expect_error(resp, 400, "invalid_request").await;
+    assert_eq!(settings(&api).await["download_path"], root);
+}
+
+#[tokio::test]
+async fn a_folder_with_models_cannot_be_the_dataset_folder() {
+    let api = Api::start().await;
+    let root = api.ready().await;
+    let id = api.create_job(MODEL).await;
+    api.wait_state(&id, "done").await;
+    let other = folder(&api, "other");
+    let resp = api
+        .put("/api/settings", json!({"download_path": other}))
+        .await;
+    assert_eq!(resp.status(), 200);
+    let alias = api.dir.path().join("alias");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    for path in [json!(root), json!(alias)] {
+        let resp = api
+            .put("/api/settings", json!({"datasets_path": path}))
+            .await;
+        expect_error(resp, 400, "invalid_request").await;
+    }
+    assert_eq!(settings(&api).await["datasets_path"], Value::Null);
+    let datasets = folder(&api, "Datasets");
+    let resp = api
+        .put("/api/settings", json!({"datasets_path": datasets}))
+        .await;
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn a_dataset_folder_with_datasets_cannot_be_the_download_folder() {
+    let api = Api::start().await;
+    let root = api.ready().await;
+    let datasets = folder(&api, "Datasets");
+    let resp = api
+        .put("/api/settings", json!({"datasets_path": datasets}))
+        .await;
+    assert_eq!(resp.status(), 200);
+    api.net
+        .set_model(&format!("datasets/{MODEL}"), &crate::support::one_file());
+    let body = json!({"kind": "dataset", "model_id": MODEL});
+    let (status, job) = status_json(api.post("/api/jobs", body).await).await;
+    assert_eq!(status, 201, "{job}");
+    api.wait_state(job["id"].as_str().unwrap(), "done").await;
+
+    let resp = api.put("/api/settings", json!({"datasets_path": ""})).await;
+    assert_eq!(resp.status(), 200);
+    let resp = api
+        .put("/api/settings", json!({"download_path": datasets}))
+        .await;
+    expect_error(resp, 400, "invalid_request").await;
+    assert_eq!(settings(&api).await["download_path"], root);
+    // Datasets below `datasets` of a download folder do not count.
+    let (_, old) = status_json(
+        api.post("/api/jobs", json!({"kind": "dataset", "model_id": MODEL}))
+            .await,
+    )
+    .await;
+    api.wait_state(old["id"].as_str().unwrap(), "done").await;
+    let other = folder(&api, "other");
+    for path in [&other, &root] {
+        let resp = api
+            .put("/api/settings", json!({"download_path": path}))
+            .await;
+        assert_eq!(resp.status(), 200);
+    }
 }

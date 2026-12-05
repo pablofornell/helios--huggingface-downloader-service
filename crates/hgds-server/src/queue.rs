@@ -22,12 +22,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::{ApiError, ErrorCode};
 use crate::db::{
-    Db, DbError, FileRow, FileState, JobDetailRow, JobRow, JobState, NewFile, NewJob, RepoKind,
-    StateChange, WaitReason,
+    DatasetFolder, Db, DbError, FileRow, FileState, JobDetailRow, JobRow, JobState, NewFile,
+    NewJob, RepoKind, StateChange, WaitReason,
 };
 use crate::download::{self, FileDone, FileError, FileJob, Found, LiveFile};
 use crate::hub::{self, HubClient, HubError};
-use crate::storage::{Space, Storage, StorageError, check_repo_path, lock, repo_dirs};
+use crate::storage::{
+    Moved, Space, Storage, StorageError, check_repo_path, job_folder, lock, repo_dirs,
+};
 
 /// Every event of a job has all its files, and a client that does not read keeps all
 /// of these in memory. A client that falls behind gets a new snapshot.
@@ -91,6 +93,21 @@ pub struct StorageStatus {
     pub total_bytes: Option<u64>,
     pub reserve_bytes: u64,
     pub message: Option<String>,
+}
+
+/// Answer of `POST /api/storage/move-datasets`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct MoveReport {
+    pub moved: usize,
+    /// Folders that a job still uses.
+    pub skipped: usize,
+    pub failed: Vec<MoveFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MoveFailure {
+    pub model_id: String,
+    pub message: String,
 }
 
 /// Events for `GET /api/events`.
@@ -259,6 +276,11 @@ struct Inner {
     wake_cleaner: Notify,
     shutdown: CancellationToken,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Held while folders move, and while a request changes the folder settings.
+    folders: Arc<tokio::sync::Mutex<()>>,
+    /// Held while a move checks, moves and updates one folder, and while a new job is
+    /// saved: no job appears in a folder between the check and the update.
+    placing: tokio::sync::Mutex<()>,
 }
 
 /// Handle of the download engine. Cheap to clone. The methods that are not async
@@ -296,6 +318,8 @@ impl Queue {
             wake_cleaner: Notify::new(),
             shutdown: CancellationToken::new(),
             tasks: Mutex::default(),
+            folders: Arc::default(),
+            placing: tokio::sync::Mutex::new(()),
         });
         let tasks = vec![
             engine.spawn(schedule(Arc::clone(&inner))),
@@ -328,13 +352,10 @@ impl Queue {
     /// Creates a job pinned to the given commit, else to the current commit of the
     /// revision.
     pub async fn create(&self, request: CreateJob) -> Result<JobDetail, ApiError> {
-        let path = self.run(|q| Ok(q.inner.db.download_path()?)).await?;
-        let root = path.ok_or_else(|| {
-            ApiError::new(
-                ErrorCode::NotInitialized,
-                "Set the download folder in the settings first.",
-            )
-        })?;
+        // Early, before the Hub. The folder is chosen again when the job is saved:
+        // the settings may change in between.
+        let kind = request.kind;
+        self.run(move |q| q.inner.place(kind, "").map(drop)).await?;
         // With a commit the revision is only a label, but it is stored and shown.
         hub::validate_revision(&request.revision)?;
         let commit = request
@@ -357,9 +378,6 @@ impl Queue {
             )
             .into());
         }
-        let folder: Vec<&str> = repo_dirs(info.kind, &info.id).collect();
-        let folder = folder.join("/");
-        check_repo_path(&folder)?;
 
         let invalid = |m: String| ApiError::new(ErrorCode::InvalidRequest, m);
         let wanted: Option<HashSet<&str>> = match &request.files {
@@ -395,17 +413,23 @@ impl Queue {
         }
         check_clashes(&files)?;
 
-        let job = NewJob {
+        let mut job = NewJob {
             id: uuid::Uuid::new_v4().to_string(),
             kind: info.kind,
             model_id: info.id.clone(),
             revision: request.revision,
             commit: info.commit.clone(),
-            destination: format!("{}/{}", root.trim_end_matches('/'), folder),
-            root,
+            root: String::new(),
+            destination: String::new(),
             files,
         };
+        // Not while a move checks, moves and updates one folder.
+        let _placing = self.inner.placing.lock().await;
         self.run(move |q| {
+            let (root, folder) = q.inner.place(job.kind, &job.model_id)?;
+            check_repo_path(&folder)?;
+            job.destination = format!("{}/{folder}", root.trim_end_matches('/'));
+            job.root = root;
             q.inner.db.insert_job(&job)?;
             q.inner.emit_job(&job.id);
             q.inner.wake_scheduler.notify_one();
@@ -518,6 +542,157 @@ impl Queue {
         self.run(|q| Ok(q.storage())).await
     }
 
+    /// A turn to change the folder settings. Refused while folders move, so that a
+    /// move never sees the folders change under it.
+    pub fn folder_turn(&self) -> Result<tokio::sync::OwnedMutexGuard<()>, ApiError> {
+        Arc::clone(&self.inner.folders)
+            .try_lock_owned()
+            .map_err(|_| {
+                ApiError::new(
+                    ErrorCode::InvalidState,
+                    "Datasets are being moved, or the folders are being changed. Try again soon.",
+                )
+            })
+    }
+
+    /// The folders that [`Queue::move_datasets`] would move now.
+    pub fn datasets_elsewhere(&self) -> Result<usize, ApiError> {
+        Ok(match self.inner.db.datasets_path()? {
+            None => 0,
+            Some(path) => {
+                let folders = self.inner.db.dataset_folders(&path)?;
+                folders.iter().filter(|f| !f.blocked).count()
+            }
+        })
+    }
+
+    /// Moves the folders of done and cancelled dataset jobs that are not in the dataset
+    /// folder there, and points their jobs to the new place. One move at a time: a second
+    /// one gets `invalid_state`. It goes on when the client goes away, so that a folder is
+    /// never moved without its jobs.
+    pub async fn move_datasets(&self) -> Result<MoveReport, ApiError> {
+        let turn = self.folder_turn()?;
+        let me = self.clone();
+        tokio::spawn(async move {
+            let _turn = turn;
+            me.move_all().await
+        })
+        .await
+        .map_err(ApiError::internal)?
+    }
+
+    async fn move_all(&self) -> Result<MoveReport, ApiError> {
+        let root = self.run(|q| Ok(q.inner.db.datasets_path()?)).await?;
+        let root = root.ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::NotInitialized,
+                "Set the dataset folder in the settings first.",
+            )
+        })?;
+        self.inner.storage.probe(&root).await?;
+        let path = root.clone();
+        let folders = self
+            .run(move |q| Ok(q.inner.db.dataset_folders(&path)?))
+            .await?;
+        let mut report = MoveReport::default();
+        // After a storage call that hung, the others would only wait as long: they fail at once.
+        let mut stalled = false;
+        for folder in folders {
+            if stalled {
+                report.failed.push(MoveFailure {
+                    model_id: folder.model_id,
+                    message: StorageError::Stalled.to_string(),
+                });
+                continue;
+            }
+            if folder.blocked || !self.settled(&folder.jobs).await {
+                report.skipped += 1;
+                continue;
+            }
+            match self.move_one(&folder, &root).await {
+                Ok(true) => report.moved += 1,
+                Ok(false) => report.skipped += 1,
+                Err(e) => {
+                    stalled = e == StorageError::Stalled;
+                    let message = e.to_string();
+                    tracing::warn!(model = folder.model_id, message, "cannot move a dataset");
+                    report.failed.push(MoveFailure {
+                        model_id: folder.model_id,
+                        message,
+                    });
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Waits a little for the storage threads of jobs that just ended. `false` when
+    /// some still run after that.
+    async fn settled(&self, jobs: &[String]) -> bool {
+        let end = Instant::now() + self.inner.storage.limits().probe_timeout;
+        loop {
+            let busy = jobs
+                .iter()
+                .any(|id| self.inner.live_of(id).is_some() || self.inner.storage.job_busy(id));
+            if !busy {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            tokio::time::sleep(BUSY_POLL).await;
+        }
+    }
+
+    /// Moves one folder; `false` when a job started to use it in the meantime.
+    async fn move_one(&self, folder: &DatasetFolder, root: &str) -> Result<bool, StorageError> {
+        let from = job_folder(&folder.root, &folder.destination)?;
+        check_repo_path(&folder.model_id)?;
+        let db_error = |e: ApiError| StorageError::Failed(e.message);
+        let _placing = self.inner.placing.lock().await;
+        let destination = format!("{}/{}", root.trim_end_matches('/'), folder.model_id);
+        let (old, new) = (folder.destination.clone(), destination.clone());
+        let in_use = self
+            .run(move |q| Ok(q.inner.db.unfinished_at(&[&old, &new])?))
+            .await
+            .map_err(db_error)?;
+        if in_use {
+            return Ok(false);
+        }
+        // Already the same folder, seen from another root: only the jobs change.
+        if destination != folder.destination {
+            let moved = self
+                .inner
+                .storage
+                .move_folder(&folder.root, from, root, &folder.model_id)
+                .await?;
+            match moved {
+                Moved::Renamed => {}
+                Moved::AlreadyThere => {
+                    tracing::info!(model = folder.model_id, "the dataset was moved before");
+                }
+                Moved::Nothing => {
+                    tracing::info!(model = folder.model_id, "the dataset has no folder");
+                }
+            }
+        }
+        let old = (folder.root.clone(), folder.destination.clone());
+        let new = (root.to_owned(), destination);
+        self.run(move |q| {
+            let ids = q
+                .inner
+                .db
+                .move_dataset_jobs((&old.0, &old.1), (&new.0, &new.1))?;
+            for id in ids {
+                q.inner.emit_job(&id);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(db_error)?;
+        Ok(true)
+    }
+
     /// Stops all work and saves the progress. Takes `Limits::shutdown` at most,
     /// even when the storage or the database hangs. What a hung database could not
     /// save is repaired at the next start, like after a crash.
@@ -563,6 +738,27 @@ fn check_clashes(files: &[NewFile]) -> Result<(), ApiError> {
 }
 
 impl Inner {
+    /// Root and folder below it of a new job, from the folder settings now. A dataset
+    /// goes to the dataset folder when there is one.
+    fn place(&self, kind: RepoKind, id: &str) -> Result<(String, String), ApiError> {
+        let datasets = self.db.datasets_path()?;
+        let datasets = datasets.filter(|_| kind == RepoKind::Dataset);
+        let folder = match datasets {
+            Some(_) => id.to_owned(),
+            None => repo_dirs(kind, id).collect::<Vec<_>>().join("/"),
+        };
+        let root = match datasets {
+            Some(d) => d,
+            None => self.db.download_path()?.ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotInitialized,
+                    "Set the download folder in the settings first.",
+                )
+            })?,
+        };
+        Ok((root, folder))
+    }
+
     fn live_of(&self, id: &str) -> Option<Arc<Live>> {
         lock(&self.active)
             .as_ref()
@@ -871,18 +1067,11 @@ impl Inner {
     /// Finds out what is already there. Returns the files that need work.
     async fn start_check(&self, job: &JobRow, live: &Live) -> Result<Vec<usize>, Outcome> {
         let rows: Vec<FileRow> = live.files.iter().map(|(r, _)| r.clone()).collect();
+        let folder = job_folder(&job.root, &job.destination)?.to_owned();
         let disk = self.storage.open_disk(&job.id, &job.root, ())?;
-        let (storage, root, id, kind, model) = (
-            self.storage.clone(),
-            job.root.clone(),
-            job.id.clone(),
-            job.kind,
-            job.model_id.clone(),
-        );
+        let (storage, root, id) = (self.storage.clone(), job.root.clone(), job.id.clone());
         let found = disk
-            .run(move |(), ctl| {
-                download::start_check(&storage, ctl, &root, &id, (kind, &model), &rows)
-            })
+            .run(move |(), ctl| download::start_check(&storage, ctl, &root, &id, &folder, &rows))
             .await?;
         let mut todo = Vec::new();
         for (i, ((row, file), found)) in live.files.iter().zip(found).enumerate() {
@@ -911,6 +1100,7 @@ impl Inner {
         workers: &mut JoinSet<(usize, Result<FileDone, FileError>)>,
     ) -> Result<(), Outcome> {
         let mut todo = todo.into_iter().peekable();
+        let folder = job_folder(&job.root, &job.destination)?;
         loop {
             // Read each time, so that a changed setting applies at once.
             let parallel = self.db.parallel_files()?.clamp(1, MAX_PARALLEL_FILES);
@@ -923,6 +1113,7 @@ impl Inner {
                     hub: self.hub.clone(),
                     job_id: job.id.clone(),
                     root: job.root.clone(),
+                    folder: folder.to_owned(),
                     kind: job.kind,
                     model_id: job.model_id.clone(),
                     commit: job.commit.clone(),

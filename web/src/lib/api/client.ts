@@ -5,6 +5,7 @@ import type {
   ErrorCode,
   Job,
   JobAction,
+  MoveDatasetsResult,
   JobDetail,
   ModelDetail,
   ModelPage,
@@ -64,6 +65,8 @@ async function toError(response: Response): Promise<ApiError> {
 /** How long one request may take, in milliseconds. */
 export interface SettingsChange {
   download_path?: string;
+  /** `""` clears it: datasets go to `<download_path>/datasets` again. */
+  datasets_path?: string;
   parallel_files?: number;
 }
 
@@ -73,6 +76,8 @@ const LIMIT = {
   storage: 60_000,
   /** The server asks Hugging Face, which can be slow or ask to wait. */
   hub: 90_000,
+  /** The server moves whole datasets, maybe from one share to another. */
+  move: 30 * 60_000,
 } as const;
 
 interface RequestOptions {
@@ -208,4 +213,7 @@ export const api = {
     request<StorageTest>('POST', '/storage/test', { body: { path }, limit: LIMIT.storage }),
   initializeStorage: (path: string) =>
     request<StorageTest>('POST', '/storage/initialize', { body: { path }, limit: LIMIT.storage }),
+  /** Moves the finished datasets into the dataset folder. Unfinished downloads stay. */
+  moveDatasets: () =>
+    request<MoveDatasetsResult>('POST', '/storage/move-datasets', { body: {}, limit: LIMIT.move }),
 };

@@ -24,10 +24,14 @@ export function installMock(): void {
     hf_user: is('gated', 'no-token', 'hf-forbidden', 'env-token') ? null : 'ada-l',
     allowed_roots: ['/mnt', '/srv/nfs'],
     version: '0.1.0',
+    datasets_path: is('datasets-folder', 'datasets-move-fail') ? '/srv/nfs/datasets' : null,
+    datasets_elsewhere: 0,
   };
   if (is('old-server')) {
     delete settings.hf_token_source;
     delete settings.hf_user;
+    delete settings.datasets_path;
+    delete settings.datasets_elsewhere;
   }
   const empty = is('profile-empty', 'access-nothing');
   let profile: AccessProfile = {
@@ -67,6 +71,7 @@ export function installMock(): void {
   }
 
   const initialized = new Set(is('first-run', 'local-fs') ? [] : ['/mnt/models']);
+  if (is('datasets-folder', 'datasets-move-fail')) initialized.add('/srv/nfs/datasets');
 
   const storage: Storage = {
     state: 'ok',
@@ -164,7 +169,7 @@ export function installMock(): void {
     ];
   }
   else if (is('library-only')) jobs = library();
-  else if (is('datasets')) {
+  else if (is('datasets', 'datasets-folder', 'datasets-move-fail')) {
     const ds = (id: string, patch: Partial<MockJob> & { progress?: number }) => makeJob(byId(id, 'dataset'), detail(byId(id, 'dataset'), 'main').files, patch);
     const ticks = ds(MANY_FILES, { state: 'running', progress: 0.4, speed_bps: 94_300_000, created_at: ago(4), started_at: ago(3) });
     for (const file of ticks.files.filter((other) => other.state === 'pending').slice(0, 3)) file.state = 'downloading';
@@ -386,6 +391,37 @@ export function installMock(): void {
     return null;
   }
 
+  /** One folder is the other, or inside it. */
+  const overlaps = (a: string, b: string) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+  const inside = (path: string, folder: string) => path.startsWith(`${folder}/`);
+  const unfinished = (job: MockJob) => ['queued', 'running', 'paused', 'failed'].includes(job.state);
+
+  /** The folders of datasets that are not in the dataset folder, with their jobs. */
+  function datasetsElsewhere(): MockJob[][] {
+    const target = settings.datasets_path;
+    if (!target) return [];
+    const folders = new Map<string, MockJob[]>();
+    for (const job of jobs) {
+      if (job.kind !== 'dataset' || inside(job.destination, target)) continue;
+      const key = `${job.root}\n${job.destination}`;
+      folders.set(key, [...(folders.get(key) ?? []), job]);
+    }
+    return [...folders.values()];
+  }
+  const targetOf = (group: MockJob[]) => `${settings.datasets_path}/${group[0]!.model_id}`;
+  /**
+   * Folders of done and cancelled jobs move. Unfinished downloads stay where they are, and so
+   * does a folder whose new place an unfinished job uses. A missing folder only gets the new place.
+   */
+  const movable = (group: MockJob[]) =>
+    !group.some(unfinished) && !jobs.some((job) => unfinished(job) && job.destination === targetOf(group));
+
+  /** The settings as the server tells them now. */
+  function view(): Settings {
+    if ('datasets_path' in settings) settings.datasets_elsewhere = datasetsElsewhere().filter(movable).length;
+    return settings;
+  }
+
   const allowed: Record<string, MockJob['state'][]> = {
     pause: ['queued', 'running'],
     resume: ['paused'],
@@ -463,6 +499,7 @@ export function installMock(): void {
       const all = detail(model, body.revision).files;
       const wanted = body.files ? all.filter((file) => body.files.includes(file.path)) : all;
       const job = makeJob(model, wanted, { revision: body.revision, commit: body.commit ?? detail(model, body.revision).commit, created_at: new Date().toISOString() });
+      if (kind === 'dataset' && settings.datasets_path) Object.assign(job, { root: settings.datasets_path, destination: `${settings.datasets_path}/${model.id}` });
       jobs.unshift(job);
       changed(job);
       return json(wire(job), 201);
@@ -510,32 +547,45 @@ export function installMock(): void {
     }
 
     if (path === '/settings' && method === 'GET') {
-      return is('settings-fail') ? fail(500, 'internal', 'database is locked') : json(settings);
+      return is('settings-fail') ? fail(500, 'internal', 'database is locked') : json(view());
     }
     if (path === '/settings' && method === 'PUT') {
       if (body.parallel_files) settings.parallel_files = body.parallel_files;
       if (body.download_path) {
         const problem = pathProblem(body.download_path);
         if (problem) return problem;
+        if (settings.datasets_path && overlaps(body.download_path, settings.datasets_path)) {
+          return fail(400, 'invalid_request', 'The download folder and the dataset folder must not be the same or inside each other.');
+        }
         if (!initialized.has(body.download_path)) return fail(409, 'not_initialized', 'The folder has no marker.');
         settings.download_path = body.download_path;
         Object.assign(storage, { state: 'ok', path: body.download_path, free_bytes: 1.24 * TB, total_bytes: 4 * TB, message: null });
         broadcast('storage', storage);
       }
-      return json(settings);
+      if (body.datasets_path === '') settings.datasets_path = null;
+      else if (typeof body.datasets_path === 'string') {
+        const problem = pathProblem(body.datasets_path);
+        if (problem) return problem;
+        if (settings.download_path && overlaps(body.datasets_path, settings.download_path)) {
+          return fail(400, 'invalid_request', 'The dataset folder and the download folder must not be the same or inside each other.');
+        }
+        if (!initialized.has(body.datasets_path)) return fail(409, 'not_initialized', 'The folder has no marker.');
+        settings.datasets_path = body.datasets_path;
+      }
+      return json(view());
     }
     if (path === '/token' && method === 'PUT') {
       const token = String(body.token ?? '');
       if (is('hf-down')) return fail(502, 'hf_unavailable', 'error sending request for url (huggingface.co)');
       if (!/^hf_\w{4,}$/.test(token) || token.includes('bad')) return fail(400, 'invalid_token', 'The Hub answered 401.');
       Object.assign(settings, { hf_token_set: true, hf_token_source: 'ui', hf_user: 'grace-h' });
-      return json(settings);
+      return json(view());
     }
     if (path === '/token' && method === 'DELETE') {
       if (is('token-remove-fail')) return fail(500, 'internal', 'Read-only file system (os error 30)');
       const env = is('both-tokens');
       Object.assign(settings, { hf_token_set: env, hf_token_source: env ? 'env' : null, hf_user: null });
-      return json(settings);
+      return json(view());
     }
     if (path === '/access-profile' && method === 'GET') {
       return is('profile-fail') ? fail(500, 'internal', 'database is locked') : json(profile);
@@ -578,6 +628,25 @@ export function installMock(): void {
         broadcast('storage', storage);
       }
       return json(testPath(body.path));
+    }
+    if (path === '/storage/move-datasets' && method === 'POST') {
+      const target = settings.datasets_path;
+      if (!target) return fail(409, 'not_initialized', 'No dataset folder is set.');
+      const result = { moved: 0, skipped: 0, failed: [] as { model_id: string; message: string }[] };
+      for (const group of datasetsElsewhere()) {
+        const id = group[0]!.model_id;
+        if (!movable(group)) result.skipped += 1;
+        else if (is('datasets-move-fail') && id === 'quiz-mini') {
+          result.failed.push({ model_id: id, message: `rename ${group[0]!.destination}: Directory not empty (os error 39)` });
+        } else {
+          for (const job of group) {
+            Object.assign(job, { root: target, destination: targetOf(group) });
+            changed(job);
+          }
+          result.moved += 1;
+        }
+      }
+      return json(result);
     }
     return fail(404, 'not_found', 'No such route.');
   }

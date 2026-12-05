@@ -114,7 +114,7 @@ Settings are read from `/etc/hgds/hgds.env` when the service starts. Restart the
 | `HGDS_HF_BASE` | `https://huggingface.co` | Hub address. Change it only for a mirror. |
 | `RUST_LOG` | `info` | Log level. |
 
-The download folder itself is set in the web interface, not in this file. It must be inside `HGDS_ALLOWED_ROOTS`.
+The download folder and the dataset folder are set in the web interface, not in this file. Both must be inside `HGDS_ALLOWED_ROOTS`. If the dataset folder is not inside one of the listed folders, add it to the list, for example `HGDS_ALLOWED_ROOTS=/mnt/models:/mnt/datasets`.
 
 ## NFS notes
 
@@ -162,7 +162,7 @@ nas.lan:/export/models  /mnt/models-share  nfs  rw,hard,nofail,_netdev,x-systemd
 
 ## How downloads behave
 
-- **Folders.** A model goes to `<download folder>/<owner>/<name>`. A dataset goes to `<download folder>/datasets/<owner>/<name>`.
+- **Folders.** A model goes to `<download folder>/<owner>/<name>`. A dataset goes to `<dataset folder>/<owner>/<name>` when you set a dataset folder in the settings, else to `<download folder>/datasets/<owner>/<name>`. The dataset folder needs its own `.hgds-root` marker, and it must not be the download folder, be inside it or contain it. It also must not be a folder that has models from before. A job keeps its folder when you change the settings. To bring datasets that are already downloaded to the dataset folder, move them from the settings in the web interface (`POST /api/storage/move-datasets`). It moves only finished datasets, and only when both folders are on the same file system.
 - **Queue.** One job runs at a time, oldest first. A job downloads up to `parallel_files` files at once (1 to 8, default 3).
 - **Resume.** An unfinished file keeps a partial file in the `.hgds` folder. Pause, a restart or an error keeps it. HGDS continues from the bytes it already has. After a restart, running jobs go back to the queue.
 - **Checks.** Large (Git LFS) files are checked with SHA-256. Other files are checked with their Git blob hash. A file that already exists with the right checksum is not downloaded again.

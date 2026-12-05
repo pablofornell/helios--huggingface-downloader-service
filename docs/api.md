@@ -72,7 +72,7 @@ Optional `task` (Hub pipeline tag) and `library` (Hub tag, for example `gguf`, `
 `JobDetail` = `Job` + `"files":[{"path":"a","size":10,"done_bytes":5,"state":"pending|downloading|verifying|done|skipped|failed","error":null}]` (`error` as a string).
 
 - `GET /api/jobs` -> `{"jobs":[Job]}` newest first.
-- `POST /api/jobs` `{"model_id":"org/name","revision":"main","files":["a"]}` -> 201 `JobDetail`. `files` null/absent = all. Unknown or empty list -> 400. Same model and destination unfinished -> 409 `duplicate_job`; a failed job counts as unfinished, so delete or cancel it first. No configured download path -> 409 `not_initialized`. Optional `commit` (40 hex): the job uses exactly this commit, and `revision` stays the label that is shown. It must be the commit the client showed to the user. An unknown commit -> `hf_not_found`; not 40 hex -> `invalid_request`.
+- `POST /api/jobs` `{"model_id":"org/name","revision":"main","files":["a"]}` -> 201 `JobDetail`. `files` null/absent = all. Unknown or empty list -> 400. Same model and destination unfinished -> 409 `duplicate_job`; a failed job counts as unfinished, so delete or cancel it first. No configured download path (for a dataset: no download path and no dataset folder) -> 409 `not_initialized`. Optional `commit` (40 hex): the job uses exactly this commit, and `revision` stays the label that is shown. It must be the commit the client showed to the user. An unknown commit -> `hf_not_found`; not 40 hex -> `invalid_request`.
 - `GET /api/jobs/{id}` -> `JobDetail`
 - `POST /api/jobs/{id}/pause` (queued, running) · `resume` (paused) · `retry` (failed) · `cancel` (queued, running, paused, failed) -> 200 `Job`; otherwise 409 `invalid_state`. `cancel` deletes the partial files of that job (its temporary folder, in the background). Files that were already complete stay in the model folder.
 - `DELETE /api/jobs/{id}` (done, failed, cancelled) -> 204; model files stay. A failed job's temporary folder is removed.
@@ -82,13 +82,19 @@ Optional `task` (Hub pipeline tag) and `library` (Hub tag, for example `gguf`, `
 `GET /api/settings` ->
 
 ```json
-{"download_path":"/mnt/models","parallel_files":3,"hf_token_set":true,"hf_token_source":"ui","hf_user":"name","allowed_roots":["/mnt"],"version":"0.1.0"}
+{"download_path":"/mnt/models","datasets_path":null,"datasets_elsewhere":0,"parallel_files":3,"hf_token_set":true,"hf_token_source":"ui","hf_user":"name","allowed_roots":["/mnt"],"version":"0.1.0"}
 ```
 
 `download_path` is null until the first configuration.
-`PUT /api/settings` `{"download_path":"/mnt/models","parallel_files":3}` (both optional) -> same shape.
+`datasets_path` is the folder for datasets. Null means `<download_path>/datasets`.
+`datasets_elsewhere` is the number of folders that `POST /api/storage/move-datasets` would move now. It is 0 when `datasets_path` is null.
+`PUT /api/settings` `{"download_path":"/mnt/models","datasets_path":"/mnt/datasets","parallel_files":3}` (all optional) -> same shape.
 `parallel_files` is 1 to 8, else 400 `invalid_request`. Everything is checked before anything is saved: one bad field changes nothing.
-The path must be absolute, below an allowed root, and initialized (else 409 `not_initialized`). It affects new jobs only.
+A path must be absolute, below an allowed root, and initialized (else 409 `not_initialized`). It affects new jobs only.
+`"datasets_path":""` removes the dataset folder: new datasets go to `<download_path>/datasets` again.
+The dataset folder and the download folder must be apart: the same folder, or one inside the other, gives 400 `invalid_request`. This is checked against the saved value of the other folder, or against its new value when both change in one request, both as written and with symlinks resolved.
+A dataset folder has the same layout as a model folder, so two more cases give 400 `invalid_request`: a new `datasets_path` that is the `root` of a model job, and a new `download_path` that is the `root` of a dataset job made with a dataset folder.
+While datasets are moved, a change of `download_path` or `datasets_path` gives 409 `invalid_state`.
 
 **Hugging Face token.**
 
@@ -107,7 +113,20 @@ The saved token is in the file `hf_token` (mode 0600) in the data folder, never 
 
 `filesystem` is a short name such as `nfs` (NFS 3 and 4 both), `cifs`, `ext4` or `tmpfs`. `filesystem`, `free_bytes`, `total_bytes` may be null. A failed write test gives `writable:false` with `message`.
 `POST /api/storage/initialize` `{"path":"/mnt/models"}` -> same shape, `initialized:true`. The folder must exist; it is never created.
-`GET /api/storage` -> `{"state":"ok|not_configured|not_initialized|unavailable|stalled","path":null,"free_bytes":null,"total_bytes":null,"reserve_bytes":5368709120,"message":null}`
+`GET /api/storage` -> `{"state":"ok|not_configured|not_initialized|unavailable|stalled","path":null,"free_bytes":null,"total_bytes":null,"reserve_bytes":5368709120,"message":null}` (the download folder)
+
+`POST /api/storage/move-datasets` `{}` -> 200
+
+```json
+{"moved":1,"skipped":0,"failed":[{"model_id":"org/name","message":"The folders are on different file systems. Move it by hand."}]}
+```
+
+Moves the datasets of done and cancelled jobs that are not in the dataset folder to `<datasets_path>/<owner>/<name>`, and changes `root` and `destination` of those jobs (a `job` event for each).
+- A folder that an unfinished job (queued, running, paused, failed) uses is skipped. So is a folder whose new place an unfinished job uses.
+- A folder is moved with one rename: both folders must be on the same file system. The old `<owner>` and `datasets` folders are removed when they are empty.
+- A folder that already exists in the new place is never replaced: that dataset fails. If the old folder is gone and the new one is there (a move by hand, or a crash), only the jobs change. If neither is there (a job that never saved a file), only the jobs change too. Both count as moved.
+- A dataset folder inside the folder to move fails that dataset.
+- No dataset folder, or one without its marker -> 409 `not_initialized`. A dataset folder that does not answer -> 503 `storage_unavailable`. A storage call that hangs fails that dataset with a message after the time limit, and the rest fail at once. A second move while one runs, or while a change of the folder settings runs, -> 409 `invalid_state`.
 
 ## Access to gated models
 
@@ -139,7 +158,7 @@ A repository has a `kind`: `model` (default everywhere) or `dataset`. Any other 
 - `GET /api/models`, `GET /api/model` and `GET /api/access` take an optional `kind`; `POST /api/jobs` and `POST /api/access` take an optional `"kind"`.
 - Each search item, the model detail, `Job`, `JobDetail` and the access answer have `"kind"`. Jobs from before this field are `model`.
 - For a dataset `pipeline_tag` and `library_name` are null. `task` filters by the tag `task_categories:<task>`, `library` by the tag `format:<library>` (for example `parquet`).
-- A dataset goes to `<root>/datasets/<owner>/<name>` (`destination`). A dataset without an owner goes to `<root>/datasets/<name>`. A model keeps `<root>/<id>`. A model id whose first part is `datasets` (any case) is refused with 400 `invalid_request`.
+- A dataset goes to `<datasets_path>/<owner>/<name>` (`destination`) when the dataset folder is set, else to `<root>/datasets/<owner>/<name>`. A dataset without an owner goes to `<datasets_path>/<name>` or `<root>/datasets/<name>`. A model keeps `<root>/<id>`. A job keeps its folder when the settings change. A model id whose first part is `datasets` (any case) is refused with 400 `invalid_request`.
 - `duplicate_job` compares kind, id and folder. A dataset `page_url` is `https://huggingface.co/datasets/<id>`.
 
 ## Data preview

@@ -367,6 +367,7 @@ pub fn router(state: AppState) -> Router {
         .route("/storage", get(routes::get_storage))
         .route("/storage/test", post(routes::test_storage))
         .route("/storage/initialize", post(routes::initialize_storage))
+        .route("/storage/move-datasets", post(routes::move_datasets))
         .route("/events", get(events::events))
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(

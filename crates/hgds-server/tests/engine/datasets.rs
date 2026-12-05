@@ -318,3 +318,100 @@ async fn five_thousand_small_files() {
     eventually("cleanup", || !e.temp_dir(&id).exists()).await;
     assert!(e.faults.count(FsOp::Remove) >= 1);
 }
+
+/// The dataset folder, initialized and saved in the settings.
+fn datasets_folder(e: &Engine) -> std::path::PathBuf {
+    let folder = e.dir.path().join("Datasets");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join(hgds_server::storage::MARKER), "x").unwrap();
+    e.db.set_settings(None, Some(Some(folder.to_str().unwrap())), None)
+        .unwrap();
+    folder
+}
+
+#[tokio::test]
+async fn a_dataset_folder_of_its_own_holds_its_temporary_files_too() {
+    const BIG: &str = "year=2007/date=2007-06-27/part-0.parquet";
+    let files = parquet(1);
+    let e = start(&files).await;
+    let folder = datasets_folder(&e);
+    e.net.script(BIG, &[Reply::HangAfter(8192)]);
+    let d = e.queue.create(dataset(DATASET)).await.unwrap();
+    let row = &d.job.row;
+    assert_eq!(row.root, folder.to_str().unwrap());
+    assert_eq!(row.destination, folder.join(DATASET).to_str().unwrap());
+    let id = row.id.clone();
+    // On the same file system as the dataset, so that the final move is a rename.
+    let part = folder.join(".hgds").join(&id).join(format!("{BIG}.part"));
+    eventually("a part in the dataset folder", || {
+        std::fs::metadata(&part).is_ok_and(|m| m.len() > 0)
+    })
+    .await;
+    assert!(!e.root().join(".hgds").join(&id).exists());
+    // The hung connection ends with a pause; the resume goes on from the part.
+    e.queue.pause(&id).unwrap();
+    e.wait(&id, JobState::Paused).await;
+    e.queue.resume(&id).unwrap();
+    e.wait(&id, JobState::Done).await;
+    let ranges: Vec<_> = e.net.cdn_seen(BIG).into_iter().map(|s| s.range).collect();
+    assert!(ranges.len() == 2 && ranges[1].is_some(), "{ranges:?}");
+    for f in &files {
+        let got = std::fs::read(folder.join(DATASET).join(&f.path)).unwrap();
+        assert!(got == f.data, "{} differs", f.path);
+    }
+    assert!(!e.root().join("datasets").exists());
+    eventually("cleanup", || !folder.join(".hgds").join(&id).exists()).await;
+    // Models stay in the download folder.
+    let model = e.create().await;
+    e.wait(&model, JobState::Done).await;
+    e.assert_files(&one_file());
+}
+
+/// A job keeps its own folder; one that is not below its root writes nothing.
+#[tokio::test]
+async fn a_job_whose_folder_is_not_below_its_root_fails_safely() {
+    let mut e = start(&parquet(1)).await;
+    let root = e.root().to_str().unwrap().to_owned();
+    let outside = e.dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let bad = [
+        (
+            "elsewhere",
+            format!("{}/org/data", outside.to_str().unwrap()),
+        ),
+        ("dots", format!("{root}/../outside/org/data")),
+        ("temp", format!("{root}/.hgds/org/data")),
+        ("same", root.clone()),
+    ];
+    for (n, (id, destination)) in bad.iter().enumerate() {
+        e.db.insert_job(&NewJob {
+            id: (*id).to_owned(),
+            kind: RepoKind::Dataset,
+            // One unfinished job per id and root.
+            model_id: format!("org/data{n}"),
+            revision: "main".to_owned(),
+            commit: COMMIT.to_owned(),
+            root: root.clone(),
+            destination: destination.clone(),
+            files: vec![NewFile {
+                path: "README.md".to_owned(),
+                size: 700,
+                blob_id: "f".repeat(40),
+                sha256: None,
+            }],
+        })
+        .unwrap();
+    }
+    e.restart().await;
+    for (id, _) in &bad {
+        let d = e.expect_error(id, "invalid_path").await;
+        assert_eq!(d.job.row.state, JobState::Failed);
+    }
+    assert!(tree(&outside).is_empty());
+    assert!(
+        tree(&e.root())
+            .iter()
+            .all(|p| p == ".hgds-root" || p.starts_with(".hgds"))
+    );
+    assert!(!e.root().join(".hgds/org").exists());
+}

@@ -99,7 +99,15 @@
   const folder = $derived(storage ? storage.path : (session.settings?.download_path ?? null));
   /** The next step is at the top of the page, not in the bar. */
   const locked = $derived(Boolean(model?.gated) && (access === 'none' || access === 'no_token'));
-  const destination = $derived(folder ? `${folder.replace(/\/$/, '')}/${folderOf(kind, realId)}` : null);
+  // A dataset folder of its own holds `<owner>/<name>` directly, without the `datasets/` part.
+  const datasetsFolder = $derived(kind === 'dataset' ? (session.settings?.datasets_path ?? null) : null);
+  const destination = $derived(
+    datasetsFolder
+      ? `${datasetsFolder.replace(/\/$/, '')}/${realId}`
+      : folder
+        ? `${folder.replace(/\/$/, '')}/${folderOf(kind, realId)}`
+        : null,
+  );
   /** The unfinished job that a new one would clash with. The server refuses the new one. */
   const blocking = $derived(
     live.jobs.find((job) => job.kind === kind && job.model_id === realId && job.destination === destination && job.state !== 'done' && job.state !== 'cancelled') ?? null,

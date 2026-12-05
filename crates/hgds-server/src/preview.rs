@@ -47,8 +47,8 @@ use crate::api::{ApiError, ApiPath, ApiQuery, AppState, ErrorCode};
 use crate::db::{FileState, JobRow};
 use crate::queue::JobDetail;
 use crate::storage::{
-    FILE_FLAGS, FsOp, IoContext, Storage, StorageError, check_repo_path, is_regular, lock,
-    open_dir, repo_dirs, split_path,
+    FILE_FLAGS, FsOp, IoContext, Storage, StorageError, check_repo_path, is_regular, job_folder,
+    lock, open_dir, split_path,
 };
 
 pub const DEFAULT_LIMIT: u64 = 50;
@@ -345,16 +345,13 @@ fn open_file(
     path: &str,
     gone: &AtomicBool,
 ) -> Result<File, ApiError> {
+    let folder = job_folder(&job.root, &job.destination).map_err(storage_error)?;
     let root = storage.open_root(&job.root).map_err(storage_error)?;
     let (dirs, name) = split_path(path);
-    let dir = open_dir(
-        &root.fd,
-        repo_dirs(job.kind, &job.model_id).chain(dirs),
-        false,
-    )
-    .during("Cannot open the folder of the file")
-    .map_err(storage_error)?
-    .ok_or_else(missing)?;
+    let dir = open_dir(&root.fd, folder.split('/').chain(dirs), false)
+        .during("Cannot open the folder of the file")
+        .map_err(storage_error)?
+        .ok_or_else(missing)?;
     storage
         .hook(FsOp::Read, path)
         .during("Cannot read the file")

@@ -426,6 +426,27 @@ async fn schema_metadata_and_rows() {
 }
 
 #[tokio::test]
+async fn a_moved_dataset_still_has_its_preview() {
+    let api = Api::start().await;
+    let id = done_job(&api).await;
+    let datasets = api.dir.path().join("Datasets");
+    std::fs::create_dir(&datasets).unwrap();
+    std::fs::write(datasets.join(".hgds-root"), "x").unwrap();
+    let resp = api
+        .put("/api/settings", json!({"datasets_path": datasets}))
+        .await;
+    assert_eq!(resp.status(), 200);
+    let (status, body) = status_json(api.post("/api/storage/move-datasets", json!({})).await).await;
+    assert_eq!((status, &body["moved"]), (200, &json!(1)), "{body}");
+    assert!(!on_disk(&api, MAIN).exists());
+    assert!(datasets.join(DATASET).join(MAIN).is_file());
+
+    let (status, page) = preview(&api, &id, &[("path", MAIN), ("limit", "2")]).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(ids(&page), [0, 1]);
+}
+
+#[tokio::test]
 async fn pages_go_across_row_groups_and_limits_are_clamped() {
     let api = Api::start().await;
     let id = done_job(&api).await;
