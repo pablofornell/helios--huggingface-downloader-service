@@ -365,13 +365,22 @@ async fn a_quiet_stream_gets_pings() {
     .await;
     let start = Instant::now();
     let mut sse = Sse::open(&api).await;
-    let (name, _) = sse.next_within("snapshot", Duration::from_secs(5)).await;
+    let (name, snapshot) = sse.next_within("snapshot", Duration::from_secs(5)).await;
     assert_eq!(name, "snapshot");
     // Nothing else happens on this server: only pings follow, one per interval.
-    for n in 1..=3 {
+    // The first storage check after the start sends the storage state once, even
+    // when it is the one in the snapshot: the stream can open before that check.
+    let mut repeat_allowed = true;
+    let mut n = 1;
+    while n <= 3 {
         let (name, data) = sse.next_within("a ping", Duration::from_secs(5)).await;
+        if repeat_allowed && name == "storage" && data == snapshot["storage"] {
+            repeat_allowed = false;
+            continue;
+        }
         assert_eq!((name.as_str(), data), ("ping", json!({})));
         assert!(start.elapsed() >= interval * n, "ping {n} came too early");
+        n += 1;
     }
 }
 
