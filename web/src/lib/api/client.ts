@@ -2,6 +2,7 @@ import type {
   Access,
   AccessAnswers,
   AccessProfile,
+  AuthorProfile,
   ErrorCode,
   Job,
   JobAction,
@@ -160,6 +161,8 @@ export interface ModelQuery {
   sort?: SortKey;
   task?: string;
   library?: string;
+  /** Only the repositories of this user or organization. */
+  author?: string;
   cursor?: string | null;
 }
 
@@ -175,6 +178,10 @@ export const api = {
   /** A model or a dataset, with its files. */
   model: (kind: RepoKind, id: string, revision: string | null, signal?: AbortSignal) =>
     request<ModelDetail>('GET', `/model${query({ kind: other(kind), id, revision })}`, { signal, limit: LIMIT.hub }),
+
+  /** A user or an organization. An older server has no such route and answers `not_found`. */
+  author: (name: string, signal?: AbortSignal) =>
+    request<AuthorProfile>('GET', `/author${query({ name })}`, { signal, limit: LIMIT.hub }),
 
   jobs: () => request<{ jobs: Job[] }>('GET', '/jobs'),
   job: (id: string) => request<JobDetail>('GET', `/jobs/${encodeURIComponent(id)}`),

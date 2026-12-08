@@ -56,6 +56,17 @@ Optional `task` (Hub pipeline tag) and `library` (Hub tag, for example `gguf`, `
 
 `license` may be null (from the `license:` tag).
 
+**Authors.** An author is a user or an organization of the Hub. An author name has 1 to 96 characters: ASCII letters, digits, `-`, `_`, `.`. It does not start with `.` or `-`, and it does not contain `..`. Another name gives 400 `invalid_request`, and the server does not ask the Hub.
+
+- `GET /api/models?author=Qwen` (also with `kind=dataset`) shows only the repositories of this author. It works together with `q`, `sort`, `task`, `library` and `cursor`. An empty `author` is no filter.
+- `GET /api/author?name=Qwen` -> the profile of the author:
+
+```json
+{"name":"Qwen","fullname":"Qwen","kind":"org","num_models":471,"num_datasets":13,"num_followers":124125,"verified":false,"pro":false}
+```
+
+`kind`: `org` | `user`. `name` is the name with the case that the Hub uses: from the answer of the Hub, else from the address after its redirect, else the name of the request. Use this `name` for the `author` filter: the filter needs the correct case. `fullname`, `num_models`, `num_datasets`, `num_followers` may be null. `verified` and `pro` are false when the Hub does not give them. The server asks the Hub for an organization first, then for a user. Neither is found -> 404 `hf_not_found`. Other Hub errors are as for `GET /api/model`.
+
 ## Jobs
 
 `Job`:

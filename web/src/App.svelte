@@ -15,6 +15,7 @@
   import { toasts } from './lib/state/toasts.svelte';
   import { repoLabel, S } from './lib/strings';
   import DataPreview from './pages/DataPreview.svelte';
+  import Author from './pages/Author.svelte';
   import Discover from './pages/Discover.svelte';
   import Downloads from './pages/Downloads.svelte';
   import Library from './pages/Library.svelte';
@@ -50,6 +51,8 @@
     switch (route.name) {
       case 'repo':
         return repoLabel(route.kind, route.id);
+      case 'author':
+        return route.author;
       case 'not_found':
         return S.notFound.title;
       case 'data':
@@ -95,6 +98,8 @@
       <Discover />
     {:else if route.name === 'repo'}
       {#key route.kind}<Model kind={route.kind} id={route.id} revision={route.params.get('revision') ?? 'main'} />{/key}
+    {:else if route.name === 'author'}
+      {#key route.author}<Author name={route.author} />{/key}
     {:else if route.name === 'downloads'}
       <Downloads />
     {:else if route.name === 'library'}

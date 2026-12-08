@@ -169,7 +169,11 @@
       <ChevronRight size={15} class="rotate-180" aria-hidden="true" />{S.model.back[kind]}
     </a>
     <div class="mt-3 flex items-start gap-x-2">
-      <h1 tabindex="-1" class="min-w-0 text-xl leading-snug [overflow-wrap:anywhere] sm:text-2xl"><ModelName id={realId} /></h1>
+      <h1 tabindex="-1" class="min-w-0 text-xl leading-snug [overflow-wrap:anywhere] sm:text-2xl">
+        <ModelName id={realId}>
+          {#snippet ownerPart(owner)}<a class="owner font-normal text-ink-3" href={href.author(owner, { kind })} title={S.author.linkHint}>{owner}</a>{/snippet}
+        </ModelName>
+      </h1>
       <CopyButton text={realId} label={S.common.copyOf(S.model.copyId)} />
     </div>
     {#if model}
@@ -331,6 +335,18 @@
 {/if}
 
 <style>
+  .owner {
+    border-radius: 2px;
+    text-decoration: underline;
+    text-decoration-color: var(--line-strong);
+    text-decoration-thickness: 1px;
+    text-underline-offset: 4px;
+  }
+  .owner:hover {
+    color: var(--ink);
+    text-decoration-color: var(--sun-strong);
+    text-decoration-thickness: 2px;
+  }
   .bar {
     box-shadow: 0 -8px 24px -16px rgb(16 21 31 / 0.25);
   }

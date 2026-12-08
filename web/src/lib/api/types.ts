@@ -46,6 +46,18 @@ export interface ModelSummary {
   private: boolean;
 }
 
+/** A user or an organization on the Hub: the publisher of models and datasets. */
+export interface AuthorProfile {
+  name: string;
+  fullname: string | null;
+  kind: 'org' | 'user';
+  num_models: number | null;
+  num_datasets: number | null;
+  num_followers: number | null;
+  verified: boolean;
+  pro: boolean;
+}
+
 export interface ModelPage {
   items: ModelSummary[];
   next_cursor: string | null;

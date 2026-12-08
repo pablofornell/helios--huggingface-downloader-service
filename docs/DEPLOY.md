@@ -61,7 +61,8 @@ To use HGDS from other computers, set `HGDS_BIND=0.0.0.0:8750` in `/etc/hgds/hgd
 - **Allowed folders**: to use another folder later, add it to `HGDS_ALLOWED_ROOTS` (separate with `:`) and restart.
 - **Database**: it is in `/var/lib/hgds`. Keep it on the local disk, never on NFS. It has your saved answers for access forms, so only the service user (and root) can read the folder.
 - **Private or gated models and datasets**: save a Hugging Face token in the web interface (Settings); no restart is needed. Or add `HF_TOKEN=...` to `/etc/hgds/hgds.env` and restart. The saved token wins.
-- **Datasets**: they go to the folder `datasets` inside the download folder.
+- **Datasets**: by default they go to the folder `datasets` inside the download folder. To keep them in a different folder, for example on a different share, set the dataset folder in Settings. That folder must be in `HGDS_ALLOWED_ROOTS` too, for example `HGDS_ALLOWED_ROOTS=/mnt/models:/mnt/datasets`.
+- **Docker**: the container sees only the folders that you mount into it. Mount the dataset folder as a second volume (for example `/mnt/datasets:/datasets`) and set `HGDS_ALLOWED_ROOTS=/models:/datasets`. HGDS cannot move old datasets between two mounts ("different file systems"). Those datasets stay in the old folder and stay in the library.
 - **Saved token**: it is in `/var/lib/hgds/hf_token`, readable by the service user only. To remove it, use the web interface. If you delete the file by hand, restart.
 - **Password**: use only letters and digits.
 - **Restart**: everyone must log in again. Downloads continue where they stopped.

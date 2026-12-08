@@ -29,7 +29,8 @@ export interface World {
   silence(on: boolean): void;
   change(model: string, patch: { state?: string; done_bytes?: number }, tell?: boolean): void;
   streams(): { open: number; opened: number };
-  requests: { method: string; path: string; body: Record<string, unknown> | null }[];
+  /** `query` is the part of the address from `?`, if there is one. */
+  requests: { method: string; path: string; query?: string; body: Record<string, unknown> | null }[];
   hang(path: string): void;
   hold(request: string): void;
   release(request: string): void;

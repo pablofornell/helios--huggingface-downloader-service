@@ -249,6 +249,209 @@ async fn a_model_cannot_have_the_owner_datasets() {
     assert!(app.hub.requests().is_empty());
 }
 
+// ---- authors ----
+
+#[tokio::test]
+async fn author_is_passed_to_the_hub_search() {
+    let app = start_app().await;
+    let cookie = app.login().await;
+    let cursor = "cursor=Y3Vyc29yOjMw%3D%3D";
+    for (query, path, parts) in [
+        (
+            "author=Qwen&q=gpt&sort=likes&task=text-generation&library=gguf".to_owned(),
+            "/api/models?",
+            vec![
+                "author=Qwen",
+                "search=gpt",
+                "sort=likes",
+                "pipeline_tag=text-generation",
+                "filter=gguf",
+            ],
+        ),
+        (
+            format!("kind=dataset&author=julien-c&library=parquet&{cursor}"),
+            "/api/datasets?",
+            vec!["author=julien-c", "filter=format%3Aparquet", cursor],
+        ),
+    ] {
+        let (status, page) = get_json(&app, &cookie, &format!("/api/models?{query}")).await;
+        assert_eq!(status, 200, "{query} {page}");
+        let sent = app.hub.requests().pop().unwrap().path_and_query;
+        assert!(sent.starts_with(path), "{sent}");
+        for part in parts {
+            assert!(sent.contains(part), "{part} missing in {sent}");
+        }
+    }
+    // Empty means no filter.
+    for query in ["author=", "q=x"] {
+        let (status, _) = get_json(&app, &cookie, &format!("/api/models?{query}")).await;
+        assert_eq!(status, 200, "{query}");
+        let sent = app.hub.requests().pop().unwrap().path_and_query;
+        assert!(!sent.contains("author="), "{sent}");
+    }
+}
+
+#[tokio::test]
+async fn an_invalid_author_never_reaches_the_hub() {
+    let app = start_app().await;
+    let cookie = app.login().await;
+    let long = "x".repeat(97);
+    for name in [
+        "a/b",
+        "a%2Fb",
+        "..",
+        "a..b",
+        ".a",
+        "-a",
+        "a%20b",
+        "%20a",
+        "a%0Ab",
+        "a%00b",
+        "a%3Fb",
+        "a%23b",
+        "%C3%BC",
+        long.as_str(),
+    ] {
+        for path in [
+            format!("/api/models?author={name}"),
+            format!("/api/models?kind=dataset&author={name}"),
+            format!("/api/author?name={name}"),
+        ] {
+            let resp = app.get(&path, &cookie).await;
+            assert_eq!(resp.status(), 400, "{path}");
+            assert_eq!(error_code(resp).await, "invalid_request", "{path}");
+        }
+    }
+    for path in ["/api/author", "/api/author?name="] {
+        let resp = app.get(path, &cookie).await;
+        assert_eq!(resp.status(), 400, "{path}");
+        assert_eq!(error_code(resp).await, "invalid_request", "{path}");
+    }
+    assert!(app.hub.requests().is_empty());
+}
+
+#[tokio::test]
+async fn an_organization_profile_matches_the_contract() {
+    let app = start_app().await;
+    let cookie = app.login().await;
+    let (status, body) = get_json(&app, &cookie, "/api/author?name=Qwen").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "name": "Qwen", "fullname": "Qwen", "kind": "org", "num_models": 471,
+            "num_datasets": 13, "num_followers": 124125, "verified": false, "pro": false
+        })
+    );
+    let sent = app.hub.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].path_and_query, "/api/organizations/Qwen/overview");
+    assert_eq!(
+        sent[0].authorization.as_deref(),
+        Some(format!("Bearer {HF_TOKEN}").as_str())
+    );
+
+    // Missing fields are null or false; the name is the one asked for.
+    let (status, body) = get_json(&app, &cookie, "/api/author?name=sparse-org").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "name": "sparse-org", "fullname": null, "kind": "org", "num_models": null,
+            "num_datasets": null, "num_followers": null, "verified": true, "pro": false
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_user_profile_is_asked_for_after_the_organization() {
+    let app = start_app().await;
+    let cookie = app.login().await;
+    let (status, body) = get_json(&app, &cookie, "/api/author?name=julien-c").await;
+    assert_eq!(status, 200);
+    // Neither the avatar nor the organizations of the user.
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "name": "julien-c", "fullname": "Julien Chaumond", "kind": "user", "num_models": 53,
+            "num_datasets": 27, "num_followers": 5441, "verified": false, "pro": true
+        })
+    );
+    let sent: Vec<String> = app
+        .hub
+        .requests()
+        .into_iter()
+        .map(|r| r.path_and_query)
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            "/api/organizations/julien-c/overview",
+            "/api/users/julien-c/overview"
+        ]
+    );
+
+    // A user name in another case: the name after the Hub's redirect, because the
+    // `author=` search needs the right case.
+    let (status, body) = get_json(&app, &cookie, "/api/author?name=Julien-C").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["name"], "julien-c");
+    assert_eq!(body["kind"], "user");
+
+    // The Hub answers 401 for an unknown organization without a token.
+    let (status, body) = get_json(&app, &cookie, "/api/author?name=user-401").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "name": "user-401", "fullname": null, "kind": "user", "num_models": null,
+            "num_datasets": null, "num_followers": null, "verified": false, "pro": false
+        })
+    );
+}
+
+#[tokio::test]
+async fn author_errors_are_mapped_to_the_contract() {
+    let app = start_app().await;
+    let cookie = app.login().await;
+    for (name, status, code, retry_after, calls) in [
+        ("nobody", 404, "hf_not_found", None, 2),
+        ("ghost-401", 404, "hf_not_found", None, 2),
+        ("limited", 503, "hf_rate_limited", Some("11"), 1),
+        ("user-limited", 503, "hf_rate_limited", Some("13"), 2),
+        ("boom", 502, "hf_unavailable", None, 1),
+        ("garbage", 502, "hf_unavailable", None, 1),
+    ] {
+        let before = app.hub.requests().len();
+        let resp = app.get(&format!("/api/author?name={name}"), &cookie).await;
+        assert_eq!(resp.status(), status, "{name}");
+        assert_eq!(
+            resp.headers()
+                .get("retry-after")
+                .map(|v| v.to_str().unwrap()),
+            retry_after,
+            "{name}"
+        );
+        assert_eq!(error_code(resp).await, code, "{name}");
+        assert_eq!(app.hub.requests().len() - before, calls, "{name}");
+    }
+    // The route needs a session.
+    let resp = app
+        .client
+        .get(app.url("/api/author?name=Qwen"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+}
+
+#[tokio::test]
+async fn author_without_a_reachable_hub_is_hf_unavailable() {
+    let hub = HubClient::new(Url::parse("http://127.0.0.1:1").unwrap(), None).unwrap();
+    let err = hub.author_info("Qwen").await.unwrap_err();
+    assert!(matches!(err, HubError::Unavailable(_)), "{err:?}");
+}
+
 // ---- model info ----
 
 #[tokio::test]

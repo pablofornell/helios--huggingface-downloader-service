@@ -31,6 +31,8 @@ const MAX_CURSOR_LEN: usize = 2048;
 const MAX_ID_SEGMENT_LEN: usize = 96;
 const MAX_REVISION_LEN: usize = 255;
 const WHOAMI_BODY_CAP: u64 = 1024 * 1024;
+/// A user overview also lists the organizations of the user.
+const AUTHOR_BODY_CAP: u64 = 1024 * 1024;
 const MAX_USER_LEN: usize = 200;
 const SEARCH_BODY_CAP: u64 = 8 * 1024 * 1024;
 const INFO_BODY_CAP: u64 = 64 * 1024 * 1024;
@@ -188,6 +190,15 @@ fn validate_model_id(id: &str) -> Result<(), HubError> {
     Ok(())
 }
 
+/// The name of a user or an organization: one segment of an id, which does not
+/// start with `-` either.
+pub fn validate_author(name: &str) -> Result<(), HubError> {
+    if name.contains('/') || name.starts_with('-') || validate_model_id(name).is_err() {
+        return Err(HubError::Invalid(format!("Invalid author {name:?}.")));
+    }
+    Ok(())
+}
+
 /// A branch, tag or commit. May contain `/` (for example `refs/pr/1`).
 pub fn validate_revision(rev: &str) -> Result<(), HubError> {
     let bad = || HubError::Invalid(format!("Invalid revision {rev:?}."));
@@ -287,6 +298,8 @@ pub struct SearchParams {
     pub sort: Sort,
     pub task: Option<String>,
     pub library: Option<String>,
+    /// Only the repositories of this user or organization.
+    pub author: Option<String>,
     pub cursor: Option<String>,
 }
 
@@ -371,6 +384,26 @@ pub struct ModelInfo {
     pub private: bool,
     pub total_size: u64,
     pub files: Vec<ModelFile>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthorKind {
+    Org,
+    User,
+}
+
+/// The profile of a user or an organization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AuthorInfo {
+    pub name: String,
+    pub fullname: Option<String>,
+    pub kind: AuthorKind,
+    pub num_models: Option<u64>,
+    pub num_datasets: Option<u64>,
+    pub num_followers: Option<u64>,
+    pub verified: bool,
+    pub pro: bool,
 }
 
 // ---- Hub wire types ----
@@ -478,6 +511,51 @@ struct RawAccess {
 #[derive(Deserialize)]
 struct RawName {
     rfilename: String,
+}
+
+/// `/api/organizations/{name}/overview` or `/api/users/{name}/overview`. The
+/// avatar and the organizations of a user are not read.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawOverview {
+    name: Option<String>,
+    fullname: Option<String>,
+    num_models: Option<u64>,
+    num_datasets: Option<u64>,
+    num_followers: Option<u64>,
+    is_verified: Option<bool>,
+    is_pro: Option<bool>,
+}
+
+impl RawOverview {
+    /// The Hub sends the name with its own case; a user overview has no name.
+    fn into_author(self, kind: AuthorKind, asked: &str) -> AuthorInfo {
+        let name = self.name.filter(|n| validate_author(n).is_ok());
+        AuthorInfo {
+            name: name.unwrap_or_else(|| asked.to_owned()),
+            fullname: self.fullname,
+            kind,
+            num_models: self.num_models,
+            num_datasets: self.num_datasets,
+            num_followers: self.num_followers,
+            verified: self.is_verified.unwrap_or(false),
+            pro: self.is_pro.unwrap_or(false),
+        }
+    }
+}
+
+/// The name in an overview URL (`…/api/users/<name>/overview`), if it is a valid name.
+fn overview_name(url: &Url) -> Option<String> {
+    let mut parts = url.path_segments()?.rev();
+    if parts.next()? != "overview" {
+        return None;
+    }
+    let name = percent_encoding::percent_decode_str(parts.next()?)
+        .decode_utf8()
+        .ok()?
+        .into_owned();
+    validate_author(&name).ok()?;
+    Some(name)
 }
 
 /// Normalizes a Hub timestamp ("...:37.000Z") to second precision; `None` if unparsable.
@@ -817,6 +895,16 @@ impl HubClient {
     }
 
     async fn get(&self, url: Url, body_cap: u64) -> Result<(bytes::Bytes, HeaderMap), HubError> {
+        let (body, headers, _) = self.get_final(url, body_cap).await?;
+        Ok((body, headers))
+    }
+
+    /// Like [`get`](Self::get), and also gives the URL after the redirects.
+    async fn get_final(
+        &self,
+        url: Url,
+        body_cap: u64,
+    ) -> Result<(bytes::Bytes, HeaderMap, Url), HubError> {
         let rb = self
             .inner
             .api
@@ -832,7 +920,8 @@ impl HubClient {
             return Err(HubError::from_status(status, resp.headers()));
         }
         let headers = resp.headers().clone();
-        Ok((read_body(resp, body_cap).await?, headers))
+        let last = resp.url().clone();
+        Ok((read_body(resp, body_cap).await?, headers, last))
     }
 
     /// The user name of a token that is not in use yet; `None` when the Hub
@@ -976,6 +1065,9 @@ impl HubClient {
         if let Some(l) = &p.library {
             validate_tag("library", l)?;
         }
+        if let Some(a) = &p.author {
+            validate_author(a)?;
+        }
         if let Some(c) = &p.cursor
             && !valid_cursor(c)
         {
@@ -1003,6 +1095,9 @@ impl HubClient {
                 Some(l) => qp.append_pair("filter", &format!("format:{l}")),
                 None => &mut qp,
             };
+            if let Some(a) = &p.author {
+                qp.append_pair("author", a);
+            }
             let more = MODEL_SEARCH_FIELDS.iter().filter(|_| is_model);
             for field in SEARCH_FIELDS.iter().chain(more) {
                 qp.append_pair("expand", field);
@@ -1019,6 +1114,56 @@ impl HubClient {
             items: raw.into_iter().map(|r| r.into_summary(p.kind)).collect(),
             next_cursor,
         })
+    }
+
+    /// The profile of a user or an organization. The Hub answers 404 for a user at
+    /// the organization path, and 401 for anything that it does not know when no
+    /// token is set: both lead to the user path, and to `NotFound` there.
+    pub async fn author_info(&self, name: &str) -> Result<AuthorInfo, HubError> {
+        let missing = |e: &HubError| matches!(e, HubError::NotFound | HubError::Forbidden);
+        let (kind, (body, canonical)) = match self.overview(name, AuthorKind::Org).await {
+            Ok(found) => (AuthorKind::Org, found),
+            Err(e) if missing(&e) => match self.overview(name, AuthorKind::User).await {
+                Ok(found) => (AuthorKind::User, found),
+                Err(e) if missing(&e) => return Err(HubError::NotFound),
+                Err(e) => return Err(e),
+            },
+            Err(e) => return Err(e),
+        };
+        let raw: RawOverview = serde_json::from_slice(&body).map_err(|_| unexpected())?;
+        Ok(raw.into_author(kind, canonical.as_deref().unwrap_or(name)))
+    }
+
+    /// The overview, and the name in the URL after the redirects. The Hub finds a
+    /// name in any case and redirects a user to the right case (`Julien-C` to
+    /// `julien-c`), but its `author=` search needs the right case.
+    async fn overview(
+        &self,
+        name: &str,
+        kind: AuthorKind,
+    ) -> Result<(bytes::Bytes, Option<String>), HubError> {
+        let (body, _, last) = self
+            .get_final(self.overview_url(name, kind)?, AUTHOR_BODY_CAP)
+            .await?;
+        Ok((body, overview_name(&last)))
+    }
+
+    /// `{base}/api/organizations/{name}/overview` or `{base}/api/users/{name}/overview`;
+    /// `name` is checked, then is one encoded path segment.
+    fn overview_url(&self, name: &str, kind: AuthorKind) -> Result<Url, HubError> {
+        validate_author(name)?;
+        let group = match kind {
+            AuthorKind::Org => "organizations",
+            AuthorKind::User => "users",
+        };
+        let mut url = self.inner.base.clone();
+        url.set_query(None);
+        url.set_fragment(None);
+        url.path_segments_mut()
+            .map_err(|()| HubError::Setup("invalid Hub base URL".to_owned()))?
+            .pop_if_empty()
+            .extend(["api", group, name, "overview"]);
+        Ok(url)
     }
 
     /// Info pinned to the commit of `revision`, cached for the configured TTL.
@@ -1188,6 +1333,109 @@ mod tests {
                 assert!(validate_id(kind, bad).is_err(), "{bad}");
             }
         }
+    }
+
+    #[test]
+    fn author_rules() {
+        for ok in ["Qwen", "julien-c", "a", "x1_Y-2.5", "a.b", &"x".repeat(96)] {
+            assert!(validate_author(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "a/b",
+            "/a",
+            "a/",
+            "..",
+            "a..b",
+            ".a",
+            "-a",
+            "a b",
+            " a",
+            "a\nb",
+            "a\tb",
+            "a\0b",
+            "a?b",
+            "a#b",
+            "a%2Fb",
+            "a\\b",
+            "über",
+            &"x".repeat(97),
+        ] {
+            assert!(validate_author(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn overview_url_keeps_the_base_path() {
+        let c = client("https://proxy.example/hf/");
+        assert_eq!(
+            c.overview_url("Qwen", AuthorKind::Org).unwrap().as_str(),
+            "https://proxy.example/hf/api/organizations/Qwen/overview"
+        );
+        let c = client("https://hub.example");
+        assert_eq!(
+            c.overview_url("julien-c", AuthorKind::User)
+                .unwrap()
+                .as_str(),
+            "https://hub.example/api/users/julien-c/overview"
+        );
+        for bad in ["..", "a/b", "a%2Fb", "."] {
+            assert!(c.overview_url(bad, AuthorKind::User).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn overview_name_from_the_final_url() {
+        let name = |u: &str| overview_name(&Url::parse(u).unwrap());
+        assert_eq!(
+            name("https://hub.example/api/users/julien-c/overview").as_deref(),
+            Some("julien-c")
+        );
+        assert_eq!(
+            name("https://p.example/hf/api/organizations/Qwen/overview").as_deref(),
+            Some("Qwen")
+        );
+        assert_eq!(name("https://hub.example/api/users/a%2Fb/overview"), None);
+        assert_eq!(name("https://hub.example/api/users/julien-c"), None);
+        assert_eq!(name("https://hub.example/overview"), None);
+    }
+
+    #[test]
+    fn overview_fields_and_their_defaults() {
+        let full: RawOverview = serde_json::from_str(
+            r#"{"_id":"x","avatarUrl":"https://a/b.png","fullname":"Qwen","name":"Qwen",
+                "isVerified":true,"plan":"team","numUsers":193,"numModels":471,"numSpaces":34,
+                "numDatasets":13,"numFollowers":124125}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            full.into_author(AuthorKind::Org, "qwen"),
+            AuthorInfo {
+                name: "Qwen".to_owned(),
+                fullname: Some("Qwen".to_owned()),
+                kind: AuthorKind::Org,
+                num_models: Some(471),
+                num_datasets: Some(13),
+                num_followers: Some(124125),
+                verified: true,
+                pro: false,
+            }
+        );
+        let sparse: RawOverview =
+            serde_json::from_str(r#"{"name":"../x","isPro":null,"numModels":null}"#).unwrap();
+        assert_eq!(
+            sparse.into_author(AuthorKind::User, "asked"),
+            AuthorInfo {
+                name: "asked".to_owned(),
+                fullname: None,
+                kind: AuthorKind::User,
+                num_models: None,
+                num_datasets: None,
+                num_followers: None,
+                verified: false,
+                pro: false,
+            }
+        );
     }
 
     #[test]

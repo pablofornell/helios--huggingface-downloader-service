@@ -137,6 +137,16 @@ for (let i = 1; i <= 24; i += 1) {
   datasets.push(data(`community-${(i % 5) + 1}/survey-${String(i).padStart(2, '0')}`, tags(i % 2 ? 'csv' : 'parquet', '1K<n<10K', ['text-classification']), 9000 - i * 240, 90 - i * 3, 1400 * i));
 }
 
+/** What the Hub tells about some publishers. The others are organizations without more details. */
+export const authors: Record<string, { fullname: string | null; kind: 'org' | 'user'; num_followers: number | null; verified?: boolean; pro?: boolean }> = {
+  northwind: { fullname: 'Northwind Research', kind: 'org', num_followers: 124_125, verified: true },
+  quantfield: { fullname: 'Quantfield', kind: 'user', num_followers: 9_410, pro: true },
+  'meridian-ai': { fullname: 'Meridian AI', kind: 'org', num_followers: 48_302, verified: true },
+  'community-1': { fullname: 'Ines Okafor', kind: 'user', num_followers: 312 },
+  'community-2': { fullname: null, kind: 'user', num_followers: 1 },
+  marketlab: { fullname: 'Market Lab', kind: 'org', num_followers: null },
+};
+
 /** Trading days: 5040 of them, like `year=2007/date=2007-06-27/part-0.parquet`. */
 function ticks(): ModelFile[] {
   const files = [file('.gitattributes', 2461), file('README.md', 13_752), file('manifest.csv', 783_039, false)];

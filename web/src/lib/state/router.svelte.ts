@@ -5,6 +5,8 @@ import type { RepoKind } from '../api/types';
 export type Route =
   | { name: 'discover'; params: URLSearchParams }
   | { name: 'repo'; kind: RepoKind; id: string; params: URLSearchParams }
+  /** A user or an organization on the Hub, with its models and datasets: `#/author/<name>?kind=…&q=…`. */
+  | { name: 'author'; author: string; params: URLSearchParams }
   | { name: 'downloads'; params: URLSearchParams }
   | { name: 'library'; params: URLSearchParams }
   /** The rows of the Parquet files of one job: `#/library/<job>/data?file=…&row=…`. */
@@ -31,6 +33,7 @@ function parse(hash: string): Route {
     return { name: 'repo', kind, id: parts.slice(1).join('/'), params };
   }
   const name = parts[0];
+  if (parts.length === 2 && name === 'author') return { name: 'author', author: parts[1]!, params };
   if (parts.length === 3 && name === 'library' && parts[2] === 'data') return { name: 'data', job: parts[1]!, params };
   if (parts.length === 1 && (name === 'downloads' || name === 'library' || name === 'settings')) {
     return { name, params };
@@ -45,9 +48,13 @@ function buildQuery(params?: Record<string, string | null | undefined>): string 
   return text ? `?${text}` : '';
 }
 
+type ListParams = { kind?: RepoKind; q?: string; sort?: string; task?: string; library?: string };
+
 export const href = {
-  discover: (params?: { kind?: RepoKind; q?: string; sort?: string; task?: string; library?: string }) =>
-    `#/${buildQuery({ ...params, kind: params?.kind === 'model' ? null : params?.kind })}`,
+  discover: (params?: ListParams) => `#/${buildQuery({ ...params, kind: params?.kind === 'model' ? null : params?.kind })}`,
+  /** The page of a user or an organization, with the same filters as Discover. */
+  author: (name: string, params?: ListParams) =>
+    `#/author/${encodeURIComponent(name)}${buildQuery({ ...params, kind: params?.kind === 'model' ? null : params?.kind })}`,
   /** The page of a model or a dataset. */
   repo: (kind: RepoKind, id: string, revision?: string | null) =>
     `#/${kind}/${id.split('/').map(encodeURIComponent).join('/')}${buildQuery({
@@ -113,7 +120,8 @@ class Router {
         (previous.name === 'repo' &&
           this.route.name === 'repo' &&
           (previous.id !== this.route.id || previous.kind !== this.route.kind)) ||
-        (previous.name === 'data' && this.route.name === 'data' && previous.job !== this.route.job)
+        (previous.name === 'data' && this.route.name === 'data' && previous.job !== this.route.job) ||
+        (previous.name === 'author' && this.route.name === 'author' && previous.author !== this.route.author)
       );
     if (samePage) return;
     window.scrollTo(0, restore);

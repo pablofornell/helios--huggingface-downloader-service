@@ -25,7 +25,9 @@ use tracing::Level;
 use crate::auth::{self, Auth};
 use crate::config::Config;
 use crate::db::{Db, DbError, RepoKind};
-use crate::hub::{Credential, HubClient, HubError, SearchPage, SearchParams, Sort, TokenSource};
+use crate::hub::{
+    AuthorInfo, Credential, HubClient, HubError, SearchPage, SearchParams, Sort, TokenSource,
+};
 use crate::preview::{self, Previews};
 use crate::queue::{self, Queue};
 use crate::storage::{Limits, Storage};
@@ -344,6 +346,7 @@ pub fn router(state: AppState) -> Router {
         .route("/logout", post(auth::logout))
         .route("/models", get(models))
         .route("/model", get(model))
+        .route("/author", get(author))
         .route("/jobs", get(routes::list_jobs).post(routes::create_job))
         .route(
             "/jobs/{id}",
@@ -413,6 +416,7 @@ struct ModelsQuery {
     sort: Sort,
     task: Option<String>,
     library: Option<String>,
+    author: Option<String>,
     cursor: Option<String>,
 }
 
@@ -427,6 +431,7 @@ async fn models(
         sort: query.sort,
         task: non_empty(query.task),
         library: non_empty(query.library),
+        author: non_empty(query.author),
         cursor: non_empty(query.cursor),
     };
     Ok(Json(state.hub.search(&params).await?))
@@ -450,4 +455,23 @@ async fn model(
     let kind = query.kind.unwrap_or_default();
     let info = state.hub.model_info(kind, &query.id, &revision).await?;
     Ok(Json(&*info).into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct AuthorQuery {
+    name: String,
+}
+
+async fn author(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<AuthorQuery>,
+) -> Result<Json<AuthorInfo>, ApiError> {
+    match state.hub.author_info(&query.name).await {
+        Ok(info) => Ok(Json(info)),
+        Err(HubError::NotFound) => Err(ApiError::new(
+            ErrorCode::HfNotFound,
+            "Hugging Face does not know this user or organization.",
+        )),
+        Err(e) => Err(e.into()),
+    }
 }

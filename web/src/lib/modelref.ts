@@ -133,6 +133,16 @@ export const hubPath = (kind: RepoKind, id: string): string => (kind === 'datase
 export const hubUrl = (kind: RepoKind, id: string, revision?: string | null): string =>
   `https://huggingface.co/${hubPath(kind, id)}${revision && revision !== 'main' ? `/tree/${encodeURIComponent(revision)}` : ''}`;
 
+/** The page of a user or an organization on the Hub. */
+export const hubAuthorUrl = (name: string): string => `https://huggingface.co/${encodeURIComponent(name)}`;
+
+/** A single word that can be the name of a user or an organization on the Hub. */
+export const isAuthorName = (text: string): boolean => {
+  const name = text.trim();
+  // The server refuses `..` in a name.
+  return SEGMENT.test(name) && !name.includes('..') && !RESERVED.has(name.toLowerCase());
+};
+
 /** Where the files of a repository go, below the download folder. */
 export const folderOf = hubPath;
 

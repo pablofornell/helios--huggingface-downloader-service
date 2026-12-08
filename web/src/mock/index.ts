@@ -1,7 +1,7 @@
 // Dev-only backend. Choose a scenario with ?scenario=NAME; add &freeze=1 to stop the simulation.
 import type { Access, AccessProfile, RepoKind, Settings, Storage, StorageTest, WaitReason } from '../lib/api/types';
 import { formFor } from './access';
-import { ago, datasets, detail, makeJob, MANY_FILES, models, parquetPreview, type MockJob } from './data';
+import { ago, authors, datasets, detail, makeJob, MANY_FILES, models, parquetPreview, type MockJob } from './data';
 
 const TB = 1e12;
 
@@ -457,8 +457,10 @@ export function installMock(): void {
       const task = params.get('task');
       const tag = params.get('library');
       const sort = params.get('sort') ?? 'trending';
+      const author = params.get('author');
       let found = listOf(kind).filter(
         (model) =>
+          (!author || model.id.startsWith(`${author}/`)) &&
           model.id.toLowerCase().includes(q) &&
           (!task || model.pipeline_tag === task || (kind === 'dataset' && model.tags.includes(`task_categories:${task}`))) &&
           (!tag || (kind === 'dataset' ? model.tags.includes(`format:${tag}`) : model.library_name === tag || model.tags.includes(tag))),
@@ -471,6 +473,30 @@ export function installMock(): void {
       if (is('more-fails') && start > 0) return fail(502, 'hf_unavailable', 'timeout');
       const next = start + 20 < found.length ? String(start + 20) : null;
       return json({ items: found.slice(start, start + 20), next_cursor: next });
+    }
+    if (path === '/author') {
+      // An older server has no such route.
+      if (is('old-server')) return fail(404, 'not_found', 'No such route.');
+      if (is('hf-down')) return fail(502, 'hf_unavailable', 'timeout');
+      const asked = params.get('name') ?? '';
+      if (!/^\w(?:[\w.-]*[\w-])?$/.test(asked)) return fail(400, 'invalid_request', 'The name is not valid.');
+      // Like the Hub: the profile is found in any case and comes back with the right case.
+      const owners = [...Object.keys(authors), ...[...models, ...datasets].map((repo) => repo.id.split('/')[0]!)];
+      const name = owners.find((owner) => owner.toLowerCase() === asked.toLowerCase()) ?? asked;
+      const owns = (list: typeof models) => list.filter((model) => model.id.startsWith(`${name}/`)).length;
+      const [ownModels, ownDatasets] = [owns(models), owns(datasets)];
+      const known = authors[name];
+      if (!known && !ownModels && !ownDatasets) return fail(404, 'hf_not_found', 'User or organization not found.');
+      return json({
+        name,
+        fullname: known ? known.fullname : name,
+        kind: known?.kind ?? 'org',
+        num_models: ownModels,
+        num_datasets: ownDatasets,
+        num_followers: known ? known.num_followers : null,
+        verified: known?.verified ?? false,
+        pro: known?.pro ?? false,
+      });
     }
     if (path === '/model') {
       if (is('hf-down')) return fail(502, 'hf_unavailable', 'timeout');
@@ -660,7 +686,7 @@ export function installMock(): void {
   /** Answers that are ready but still on their way. */
   const held = new Map<string, (() => void)[]>();
   const lost = new Set<string>();
-  const SLOW = new Set(['/models', '/model', '/jobs', '/storage', '/settings', '/access', '/access-profile']);
+  const SLOW = new Set(['/models', '/model', '/author', '/jobs', '/storage', '/settings', '/access', '/access-profile']);
   window.fetch = async (input, init) => {
     const target = new URL(input instanceof Request ? input.url : String(input), location.href);
     if (!target.pathname.startsWith('/api/')) return realFetch(input, init);
@@ -679,6 +705,8 @@ export function installMock(): void {
     (window as never as { __mock: { requests: unknown[] } }).__mock.requests.push({
       method: init?.method ?? 'GET',
       path,
+      // Only when there is one, so the requests without one look the same as before.
+      ...(target.search ? { query: target.search } : {}),
       body: init?.body ? JSON.parse(String(init.body)) : null,
     });
     const answer = route(init?.method ?? 'GET', path, target.searchParams, init?.body ? JSON.parse(String(init.body)) : {});
@@ -745,7 +773,7 @@ export function installMock(): void {
       /** How many answers are held back. */
       held: (request: string) => held.get(request)?.length ?? 0,
       streams: () => ({ open: streams.size, opened }),
-      requests: [] as { method: string; path: string; body: unknown }[],
+      requests: [] as { method: string; path: string; query?: string; body: unknown }[],
     },
   });
 }

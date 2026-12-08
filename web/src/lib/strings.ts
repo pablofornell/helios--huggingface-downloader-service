@@ -1,7 +1,7 @@
 // Every word the user can read or hear (screen reader) lives in this file.
 
 import type { AccessProfile, AccessStatus, FileState, Job, JobState, RepoKind, SortKey, StorageState, WaitReason } from './api/types';
-import { plural } from './format';
+import { count, plural } from './format';
 
 type ByKind = Record<RepoKind, string>;
 
@@ -158,6 +158,33 @@ export const S = {
     emptyTitle: { model: 'No models match', dataset: 'No datasets match' } satisfies ByKind,
     emptyText: 'Try fewer words, or remove a filter.',
     moreFailed: { model: 'The next models did not load.', dataset: 'The next datasets did not load.' } satisfies ByKind,
+  },
+
+  /** The page of a user or an organization: the publisher of models and datasets. */
+  author: {
+    kinds: { org: 'Organization', user: 'User' },
+    verified: 'Verified',
+    pro: 'PRO',
+    handle: (name: string) => `@${name}`,
+    followers: (n: number) => `${count(n)} ${n === 1 ? 'follower' : 'followers'}`,
+    tabs: (name: string) => `Models and datasets of ${name}`,
+    tabCount: (n: number) => `, ${n.toLocaleString('en')}`,
+    searchLabel: (kind: RepoKind, name: string) => `Search the ${S.kinds.many[kind].toLowerCase()} of ${name}`,
+    searchPlaceholder: (kind: RepoKind) => `Search ${S.kinds.many[kind].toLowerCase()}`,
+    emptyTitle: (kind: RepoKind, name: string) => `${name} has no ${S.kinds.many[kind].toLowerCase()} that match`,
+    noneTitle: (kind: RepoKind, name: string) => `${name} has no public ${S.kinds.many[kind].toLowerCase()}`,
+    showOther: (kind: RepoKind) => `Show the ${S.kinds.many[kind].toLowerCase()}`,
+    noneText: (kind: RepoKind) => `This publisher has no public ${S.kinds.many[kind].toLowerCase()} on Hugging Face.`,
+    notFoundTitle: 'Publisher not found',
+    notFoundText: (name: string) => `No user or organization on Hugging Face has the name “${name}”. Check the spelling.`,
+    invalidTitle: 'This is not a valid publisher name',
+    invalidText: 'A name has only letters, digits, hyphens, underscores and periods.',
+    searchFor: (name: string) => `Search for “${name}”`,
+    detailsFailed: 'The details did not load.',
+    open: (name: string) => `Open publisher ${name}`,
+    /** Before the name of the publisher on a card. Only a screen reader says it. */
+    cardLabel: 'Publisher',
+    linkHint: 'Open the publisher page',
   },
 
   model: {

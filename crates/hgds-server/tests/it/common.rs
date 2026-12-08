@@ -126,6 +126,17 @@ async fn handle(State(hub): State<FakeHub>, uri: Uri, headers: HeaderMap) -> Res
         }
         return search(&uri);
     }
+    let overview = |group: &str| {
+        path.strip_prefix(group)?
+            .strip_suffix("/overview")
+            .map(str::to_owned)
+    };
+    if let Some(name) = overview("/api/organizations/") {
+        return org_overview(&name);
+    }
+    if let Some(name) = overview("/api/users/") {
+        return user_overview(&name);
+    }
     let info = path.strip_prefix("/api/models/");
     if let Some(rest) = info.or_else(|| path.strip_prefix("/api/datasets/"))
         && let Some((id, _revision)) = rest.split_once("/revision/")
@@ -185,6 +196,51 @@ fn search(uri: &Uri) -> Response {
             .insert("link", HeaderValue::from_str(&link).unwrap());
     }
     response
+}
+
+/// Like the Hub: a user is not at the organization path, and without a token
+/// some names give 401 instead of 404.
+fn org_overview(name: &str) -> Response {
+    match name {
+        "Qwen" => json_response(
+            StatusCode::OK,
+            json!({
+                "_id": "abc", "avatarUrl": "https://cdn.example/qwen.png", "fullname": "Qwen",
+                "name": "Qwen", "isVerified": false, "plan": "team", "numUsers": 193,
+                "numModels": 471, "numSpaces": 34, "numDatasets": 13, "numFollowers": 124125
+            }),
+        ),
+        "sparse-org" => json_response(StatusCode::OK, json!({"_id": "abc", "isVerified": true})),
+        "ghost-401" | "user-401" => StatusCode::UNAUTHORIZED.into_response(),
+        "limited" => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "11")]).into_response(),
+        "boom" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        "garbage" => "this is not json".into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn user_overview(name: &str) -> Response {
+    match name {
+        // No `name` field.
+        "julien-c" => json_response(
+            StatusCode::OK,
+            json!({
+                "_id": "abc", "avatarUrl": "https://cdn.example/j.png", "isPro": true,
+                "fullname": "Julien Chaumond", "numModels": 53, "numDatasets": 27,
+                "numFollowers": 5441, "orgs": [{"name": "huggingface"}]
+            }),
+        ),
+        "user-401" => json_response(StatusCode::OK, json!({"fullname": null, "isPro": null})),
+        // Like the Hub: a name in another case redirects to the right one.
+        "Julien-C" => (
+            StatusCode::TEMPORARY_REDIRECT,
+            [(LOCATION, "/api/users/julien-c/overview")],
+        )
+            .into_response(),
+        "ghost-401" => StatusCode::UNAUTHORIZED.into_response(),
+        "user-limited" => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "13")]).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn model(id: &str) -> Response {

@@ -7,6 +7,8 @@ export interface DiscoverQuery {
   sort: SortKey;
   task: string;
   library: string;
+  /** Only the repositories of this user or organization. */
+  author?: string;
 }
 
 const SORTS: SortKey[] = ['trending', 'downloads', 'likes', 'modified'];
@@ -23,7 +25,7 @@ export function readQuery(params: URLSearchParams): DiscoverQuery {
 }
 
 /** Lives outside the page, so Back from a model shows the same list at once. */
-class Discover {
+export class Listing {
   items = $state.raw<ModelSummary[]>([]);
   cursor = $state<string | null>(null);
   status = $state<'idle' | 'loading' | 'ready' | 'error'>('idle');
@@ -46,7 +48,8 @@ class Discover {
     this.#abort = abort;
     this.#key = key;
     // Models never stand under the title of datasets, not even while the new list loads.
-    if (this.#query?.kind !== query.kind) {
+    // The models of one publisher never stand under the name of another.
+    if (this.#query?.kind !== query.kind || (this.#query?.author ?? '') !== (query.author ?? '')) {
       this.items = [];
       this.cursor = null;
     }
@@ -96,4 +99,6 @@ class Discover {
   }
 }
 
-export const discover = new Discover();
+export const discover = new Listing();
+/** The list on the page of one publisher. Discover keeps its own list. */
+export const authorListing = new Listing();
