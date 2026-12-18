@@ -89,7 +89,7 @@ Optional `task` (Hub pipeline tag) and `library` (Hub tag, for example `gguf`, `
 - `GET /api/jobs/{id}` -> `JobDetail`
 - `POST /api/jobs/{id}/pause` (queued, running) · `resume` (paused) · `retry` (failed) · `cancel` (queued, running, paused, failed) -> 200 `Job`; otherwise 409 `invalid_state`. `cancel` deletes the partial files of that job (its temporary folder, in the background). Files that were already complete stay in the model folder.
 - `DELETE /api/jobs/{id}` (done, failed, cancelled) -> 204; model files stay. A failed job's temporary folder is removed.
-- `DELETE /api/jobs/{id}?files=true` (done only, else 409 `invalid_state`) -> 200 `{"removed_files":12,"kept_files":0,"freed_bytes":123}`. Deletes the files of the job from the storage, then the folders that are empty after that, then the job.
+- `DELETE /api/jobs/{id}?files=true` (done only, else 409 `invalid_state`) -> 200 `{"removed_files":12,"kept_files":0,"freed_bytes":123}`. Deletes the files of the job from the storage, then the folders that are empty after that, then the job. `freed_bytes` is the size of the deleted files: snapshots on the file server can still keep the space in use.
   - Only files that the job lists are deleted, also when they were there before the download. A file that another job in the same folder lists stays (`kept_files`), except when that job was cancelled. The folder can have another name there (a link, or a second mount). Other files in the folder stay too.
   - A file that is already gone is not an error. A symlink is removed, never followed; a linked folder gives 400 `invalid_path`.
   - On an error, for example 503 `storage_unavailable`, the job stays, and the same request can finish the work. The message says what failed.

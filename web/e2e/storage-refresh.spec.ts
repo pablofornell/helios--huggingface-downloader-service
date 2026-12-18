@@ -12,7 +12,7 @@ test('after a delete the refresh shows the new free space', async ({ page }) => 
   const pill = page.getByTestId('storage-pill');
   await page.getByRole('button', { name: 'Delete fjord/rerank-fjord-m and its files' }).click();
   await page.getByRole('button', { name: 'Delete files' }).click();
-  await expect(announcer(page)).toContainText('freed');
+  await expect(announcer(page)).toContainText('14 files deleted');
   await expect(pill).toContainText('1.24 TB');
   await header(page).click();
   await expect(pill).toContainText('1.26 TB');

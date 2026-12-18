@@ -28,7 +28,7 @@ test('delete says what goes, deletes the files and tells the freed size', async 
   await confirmed(page);
   await expect(rows(page)).toHaveCount(4);
   await expect(announcer(page)).toHaveText(
-    `${FJORD} is deleted. 14 files deleted, 16.8 GB freed. The file server can take some seconds to show the new free space.`,
+    `${FJORD} is deleted. 14 files deleted, 16.8 GB. The free space can change some seconds later. Snapshots on the file server can keep the space in use.`,
   );
   expect(await deletes(page)).toMatchObject([{ path: expect.stringMatching(/^\/jobs\/job-\d+$/), query: '?files=true' }]);
   await expect(page.getByRole('heading', { name: 'Library', level: 1 })).toBeFocused();
@@ -41,7 +41,7 @@ test('files that another download in the folder has stay, and the page says so',
   await trash(page, ORION).first().click();
   await expect(page.getByRole('alertdialog')).toContainText('Another download uses the same folder. The files that it also has stay on the server.');
   await confirmed(page);
-  await expect(announcer(page)).toContainText('1 file deleted, 8.54 GB freed. 1 file stays, because another download in this folder uses it.');
+  await expect(announcer(page)).toContainText('1 file deleted, 8.54 GB. 1 file stays, because another download in this folder uses it.');
   // All files of this one are in the other too.
   await trash(page, ORION).first().click();
   await confirmed(page);

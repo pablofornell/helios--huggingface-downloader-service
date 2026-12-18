@@ -480,12 +480,12 @@ export const S = {
     removeFolder: 'The files are in this folder:',
     removeConfirm: 'Delete files',
     removed: (model: string) => `${model} is deleted`,
-    /** Said when files left the disk. The file server tells the new free space late. */
+    /** No promise about free space: a file server tells it late, and its snapshots can hold deleted files. */
     removedText: (files: number, freed: number, kept: number) =>
       [
-        files ? `${plural(files, 'file')} deleted, ${bytes(freed)} freed.` : 'No files were deleted.',
+        files ? `${plural(files, 'file')} deleted, ${bytes(freed)}.` : 'No files were deleted.',
         kept ? `${plural(kept, 'file')} ${kept === 1 ? 'stays' : 'stay'}, because another download in this folder uses ${kept === 1 ? 'it' : 'them'}.` : '',
-        freed ? 'The file server can take some seconds to show the new free space.' : '',
+        freed ? 'The free space can change some seconds later. Snapshots on the file server can keep the space in use.' : '',
       ]
         .filter(Boolean)
         .join(' '),
