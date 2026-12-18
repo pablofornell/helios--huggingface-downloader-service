@@ -412,9 +412,12 @@ async fn links_that_do_not_work() {
     api.faults.heal();
     // It fails in the middle: the connection breaks, the download is not short.
     std::fs::write(folder(&api).join("weights.bin"), "other").unwrap();
-    let resp = fetch(&api, &link, None).await;
-    assert_eq!(resp.status(), 200);
-    assert!(resp.bytes().await.is_err());
+    // That can be so early that the client does not even get the status.
+    let url = api.url(link["path"].as_str().unwrap());
+    if let Ok(resp) = api.client.get(url).send().await {
+        assert_eq!(resp.status(), 200);
+        assert!(resp.bytes().await.is_err());
+    }
     let again = api.post(&make, json!({})).await;
     expect_error(again, 404, "not_found").await;
 
