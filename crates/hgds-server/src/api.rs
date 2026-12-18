@@ -19,9 +19,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
-use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
+use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use tracing::Level;
 
+use crate::archive::Links;
 use crate::auth::{self, Auth};
 use crate::config::Config;
 use crate::db::{Db, DbError, RepoKind};
@@ -30,10 +31,10 @@ use crate::hub::{
 };
 use crate::preview::{self, Previews};
 use crate::queue::{self, Queue};
-use crate::storage::{Limits, Storage};
+use crate::storage::{Limits, Storage, StorageError};
 use crate::token::{self, TokenFile};
 use crate::web::{self, Assets};
-use crate::{access, events, routes};
+use crate::{access, archive, events, routes};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -144,6 +145,15 @@ impl ApiError {
     pub fn internal(cause: impl std::fmt::Display) -> Self {
         tracing::error!(%cause, "internal error");
         Self::new(ErrorCode::Internal, "Internal error.")
+    }
+
+    /// A storage error of a request for files that are there already.
+    pub(crate) fn reading(e: StorageError) -> Self {
+        match e {
+            // The share is not mounted: for these files that is the same as not there.
+            StorageError::NotInitialized => Self::new(ErrorCode::StorageUnavailable, e.to_string()),
+            other => other.into(),
+        }
     }
 
     pub fn not_found() -> Self {
@@ -289,6 +299,8 @@ pub struct AppState {
     pub token_file: TokenFile,
     /// The threads that read file previews.
     pub previews: Previews,
+    /// The download links.
+    pub links: Links,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -335,6 +347,7 @@ impl AppState {
             assets: Arc::new(web::Embedded),
             token_file,
             previews,
+            links: Links::default(),
         })
     }
 }
@@ -357,6 +370,7 @@ pub fn router(state: AppState) -> Router {
         .route("/jobs/{id}/retry", post(routes::retry_job))
         .route("/jobs/{id}/cancel", post(routes::cancel_job))
         .route("/jobs/{id}/preview", get(preview::preview))
+        .route("/jobs/{id}/link", post(archive::create_link))
         .route(
             "/settings",
             get(routes::get_settings).put(routes::put_settings),
@@ -368,6 +382,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/access", get(access::get_access).post(access::post_access))
         .route("/storage", get(routes::get_storage))
+        .route("/storage/refresh", post(routes::refresh_storage))
         .route("/storage/test", post(routes::test_storage))
         .route("/storage/initialize", post(routes::initialize_storage))
         .route("/storage/move-datasets", post(routes::move_datasets))
@@ -381,6 +396,8 @@ pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .route("/login", post(auth::login))
+        // The token in the path is the permission.
+        .route("/download/{token}/{name}", get(archive::download))
         .merge(protected)
         .method_not_allowed_fallback(not_found)
         .layer(middleware::from_fn(auth::guard))
@@ -394,10 +411,20 @@ pub fn router(state: AppState) -> Router {
         .layer(
             // Method and URI only; headers (cookies, tokens) are never logged.
             TraceLayer::new_for_http()
-                .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
+                .make_span_with(request_span)
                 .on_response(DefaultOnResponse::new().level(Level::INFO)),
         )
         .with_state(state)
+}
+
+/// Whoever has a download link can use it: its token never reaches the log.
+fn request_span(request: &Request) -> tracing::Span {
+    let uri = if request.uri().path().starts_with(archive::DOWNLOAD_PATH) {
+        format!("{}...", archive::DOWNLOAD_PATH)
+    } else {
+        request.uri().to_string()
+    };
+    tracing::info_span!("request", method = %request.method(), %uri, version = ?request.version())
 }
 
 async fn not_found() -> ApiError {

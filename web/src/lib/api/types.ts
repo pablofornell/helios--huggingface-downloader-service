@@ -156,6 +156,25 @@ export interface MoveDatasetsResult {
   failed: { model_id: string; message: string }[];
 }
 
+/** The answer to `DELETE /jobs/{id}?files=true`. */
+export interface DeleteFilesResult {
+  removed_files: number;
+  /** Files that another download in the same folder also has. */
+  kept_files: number;
+  freed_bytes: number;
+}
+
+/** The answer to `POST /jobs/{id}/link`: a link that needs no login. */
+export interface DownloadLink {
+  /** Relative to the origin of this page. */
+  path: string;
+  name: string;
+  size: number;
+  /** `true`: an uncompressed .tar of all files. `false`: the one file itself. */
+  archive: boolean;
+  expires_at: string;
+}
+
 export interface StorageTest {
   path: string;
   exists: boolean;

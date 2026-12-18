@@ -4,6 +4,7 @@ import type { Job } from './api/types';
 import { bytes } from './format';
 import { confirm } from './state/confirm.svelte';
 import { live } from './state/live.svelte';
+import { router } from './state/router.svelte';
 import { session } from './state/session.svelte';
 import { toasts } from './state/toasts.svelte';
 import { explain, repoLabel, S } from './strings';
@@ -62,15 +63,50 @@ export async function removeJob(job: Job): Promise<void> {
   }
 }
 
+/** Deletes the files on the server too. */
 export async function removeFromLibrary(job: Job): Promise<void> {
+  const name = repoLabel(job.kind, job.model_id);
   const ok = await confirm.ask({
     title: S.library.removeTitle,
-    paragraphs: [S.library.removeText, S.library.removeStay],
+    paragraphs: [
+      S.library.removeText(name, job.file_count, bytes(job.total_bytes)),
+      ...(live.jobs.some((other) => other.id !== job.id && other.destination === job.destination && other.state !== 'cancelled') ? [S.library.removeShared] : []),
+      S.library.removeFolder,
+    ],
     code: job.destination,
     confirmLabel: S.library.removeConfirm,
+    danger: true,
   });
-  if (ok && (await live.remove(job))) {
-    toasts.show({ kind: 'ok', title: S.library.removed });
+  if (!ok) return;
+  toasts.announce(S.library.removingOf(name));
+  let reason: string | undefined;
+  const result = await live.deleteFiles(job, (message) => (reason = message));
+  if (result) {
+    toasts.show({
+      kind: 'ok',
+      title: S.library.removed(name),
+      text: S.library.removedText(result.removed_files, result.freed_bytes, result.kept_files),
+    });
+  }
+  // It can take minutes. The user may be on another page by now, or in another dialog.
+  const here = router.route.name === 'library';
+  if (here) await keepFocus();
+  if (reason === undefined) return;
+  const failed = { title: S.library.removeFailed, text: S.library.removeFailedText(name, reason) };
+  if (!here || document.querySelector('dialog[open]')) {
+    toasts.show({ kind: 'error', ...failed });
+    return;
+  }
+  const entryOnly = await confirm.ask({
+    title: failed.title,
+    paragraphs: [failed.text, S.library.removeEntryText],
+    code: job.destination,
+    confirmLabel: S.library.removeEntry,
+    cancelLabel: S.library.removeKeep,
+    danger: true,
+  });
+  if (entryOnly && (await live.remove(job))) {
+    toasts.show({ kind: 'ok', title: S.library.removedEntry(name) });
     await keepFocus();
   }
 }

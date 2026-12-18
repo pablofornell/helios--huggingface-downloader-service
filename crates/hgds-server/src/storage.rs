@@ -9,7 +9,7 @@
 //! - Nothing is written unless the marker file `.hgds-root` is present in the
 //!   very directory that was opened. The root itself is never created.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
@@ -888,6 +888,124 @@ impl Storage {
         Ok(Moved::Renamed)
     }
 
+    // ---- files of a finished job ----
+
+    /// Runs `f` on a storage thread of the job. It may take long, as long as it makes
+    /// progress (see [`DiskCtl::check`]). A call that hangs ends the wait, not the call:
+    /// until it returns, its thread counts as busy, so that no job starts on this root.
+    pub(crate) async fn run_long<T: Send + 'static>(
+        &self,
+        job_id: &str,
+        root: &str,
+        stop: &CancellationToken,
+        f: impl FnOnce(&Self, &DiskCtl) -> Result<T, StorageError> + Send + 'static,
+    ) -> Result<T, StorageError> {
+        let disk = self.open_disk(job_id, root, stop, ())?;
+        let storage = self.clone();
+        let work = disk.run(move |(), ctl| f(&storage, ctl));
+        tokio::pin!(work);
+        let every = (self.limits().write_stall / 10).max(Duration::from_millis(10));
+        loop {
+            tokio::select! {
+                result = &mut work => return result,
+                () = tokio::time::sleep(every) => {
+                    if self.stalled(root) {
+                        return Err(StorageError::Stalled);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Removes `files` (paths below `folder`, sorted), then the folders that are empty
+    /// after that, up to the root. Other files stay, and so do those that `needed` lists
+    /// for this folder. Its keys are full paths: another path can be the same folder
+    /// (a link, or a second mount). What is already gone is fine, so a
+    /// removal that stopped in the middle can run again. Call on a storage thread.
+    pub(crate) fn remove_files(
+        &self,
+        ctl: &DiskCtl,
+        root: &str,
+        folder: &str,
+        files: &[String],
+        needed: &HashMap<String, HashSet<String>>,
+    ) -> Result<Removed, StorageError> {
+        const WHAT: &str = "Cannot delete the files";
+        let root = self.open_root(root)?;
+        let mut removed = Removed::default();
+        let here = match open_dir(&root.fd, folder.split('/'), false).during(WHAT)? {
+            None => return Ok(removed),
+            Some(dir) => rustix::fs::fstat(&dir).during(WHAT)?,
+        };
+        let mut keep = Vec::new();
+        for (other, files) in needed {
+            ctl.check()?;
+            match rustix::fs::stat(other) {
+                Ok(s) if (s.st_dev, s.st_ino) == (here.st_dev, here.st_ino) => keep.push(files),
+                Ok(_) | Err(Errno::NOENT | Errno::NOTDIR) => {}
+                // It may be this folder: do not guess.
+                Err(e) => return Err(e).during("Cannot look at the folder of another download"),
+            }
+        }
+        // Every folder that may be empty afterwards.
+        let mut dirs = BTreeSet::new();
+        let mut open: Option<(String, Option<OwnedFd>)> = None;
+        for path in files {
+            ctl.check()?;
+            check_repo_path(path)?;
+            if keep.iter().any(|files| files.contains(path)) {
+                removed.kept += 1;
+                continue;
+            }
+            let full = format!("{folder}/{path}");
+            let (dir, name) = full.rsplit_once('/').unwrap_or(("", &full));
+            if open.as_ref().is_none_or(|(d, _)| d != dir) {
+                if let Some((_, Some(fd))) = &open {
+                    rustix::fs::fsync(fd).during(WHAT)?;
+                }
+                let fd = open_dir(&root.fd, dir.split('/'), false).during(WHAT)?;
+                open = Some((dir.to_owned(), fd));
+                let parents = dir.match_indices('/').map(|(i, _)| &dir[..i]);
+                dirs.extend(parents.chain([dir]).map(str::to_owned));
+            }
+            let Some((_, Some(fd))) = &open else {
+                continue;
+            };
+            let Some(stat) = stat_in(fd, name).during(WHAT)? else {
+                continue;
+            };
+            if is_dir(&stat) {
+                continue; // not ours
+            }
+            self.hook(FsOp::Remove, path).during(WHAT)?;
+            // The call above may have hung until nobody waited any more.
+            ctl.check()?;
+            match rustix::fs::unlinkat(fd, name, AtFlags::empty()) {
+                Ok(()) => {
+                    removed.files += 1;
+                    if is_regular(&stat) {
+                        removed.bytes += u64::try_from(stat.st_size).unwrap_or(0);
+                    }
+                }
+                Err(Errno::NOENT) => {}
+                Err(e) => return Err(e).during(WHAT),
+            }
+        }
+        // The entry of the job goes next: a power cut must not bring the files back.
+        if let Some((_, Some(fd))) = &open {
+            rustix::fs::fsync(fd).during(WHAT)?;
+        }
+        // A folder sorts before what is in it. One that is not empty stays.
+        for dir in dirs.iter().rev() {
+            ctl.check()?;
+            let (parents, name) = split_path(dir);
+            if let Ok(Some(parent)) = open_dir(&root.fd, parents, false) {
+                let _ = rustix::fs::unlinkat(&parent, name, AtFlags::REMOVEDIR);
+            }
+        }
+        Ok(removed)
+    }
+
     // ---- writers ----
 
     /// Starts a storage thread for a job. `state` lives and dies on that thread,
@@ -948,6 +1066,15 @@ impl Storage {
             .values()
             .any(|w| w.job_id == job_id)
     }
+}
+
+/// What [`Storage::remove_files`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Removed {
+    pub files: usize,
+    pub bytes: u64,
+    /// Files that stay because another job needs them.
+    pub kept: usize,
 }
 
 /// What [`Storage::move_folder`] did.

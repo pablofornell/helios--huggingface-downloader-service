@@ -1,9 +1,12 @@
-//! Links that leave the app: only plain `https://huggingface.co/...` goes to the system browser.
+//! Links that leave the app: only plain `https://huggingface.co/...` and the download links
+//! of the saved server go to the system browser.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use url::{Host, Url};
+
+use crate::server_url::same_origin;
 
 /// At most one browser launch per this interval, so a page cannot spam the desktop.
 const MIN_INTERVAL: Duration = Duration::from_secs(1);
@@ -16,6 +19,15 @@ pub fn is_huggingface(url: &Url) -> bool {
         && url.port().is_none()
         && url.username().is_empty()
         && url.password().is_none()
+}
+
+/// Whether `url` is a download link of the saved server. Such a link needs no login, so the
+/// system browser can use it, with its own list of downloads and its own resume.
+pub fn is_download(url: &Url, server: Option<&Url>) -> bool {
+    server.is_some_and(|s| same_origin(url, s))
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path().starts_with("/api/download/")
 }
 
 /// Allows one event per [`MIN_INTERVAL`].
@@ -43,14 +55,14 @@ impl RateLimit {
     }
 }
 
-/// Opens `url` in the system browser if the rule and the rate limit allow it.
+/// Opens `url` in the system browser if a rule and the rate limit allow it.
 /// The launch runs on its own thread because the opener waits for the helper program.
 /// Returns whether a launch was started.
-pub fn open_in_browser(url: &Url, limit: &RateLimit) -> bool {
-    if !is_huggingface(url) || !limit.allow(Instant::now()) {
+pub fn open_in_browser(url: &Url, server: Option<&Url>, limit: &RateLimit) -> bool {
+    if !(is_huggingface(url) || is_download(url, server)) || !limit.allow(Instant::now()) {
         return false;
     }
-    // `Url::as_str` is the serialized form: it starts with `https:` and has no spaces.
+    // `Url::as_str` is the serialized form: it starts with `http` and has no spaces.
     let target = url.as_str().to_owned();
     std::thread::spawn(move || {
         if let Err(e) = tauri_plugin_opener::open_url(&target, None::<&str>) {
@@ -116,6 +128,28 @@ mod tests {
     }
 
     #[test]
+    fn only_downloads_of_the_saved_server() {
+        let server = Url::parse("http://nas.lan:8750").unwrap();
+        let ok = |s: &str| is_download(&Url::parse(s).unwrap(), Some(&server));
+        assert!(ok("http://nas.lan:8750/api/download/abc/model.tar"));
+        for s in [
+            "http://nas.lan:8750/",
+            "http://nas.lan:8750/api/jobs",
+            "http://nas.lan:8750/api/download/../jobs",
+            "http://nas.lan/api/download/abc/model.tar",
+            "https://nas.lan:8750/api/download/abc/model.tar",
+            "http://evil.example/api/download/abc/model.tar",
+            "http://nas.lan:8750@evil.example/api/download/abc/x",
+            "http://user@nas.lan:8750/api/download/abc/x",
+            "file:///api/download/abc/x",
+        ] {
+            assert!(!ok(s), "{s}");
+        }
+        let link = Url::parse("http://nas.lan:8750/api/download/abc/x").unwrap();
+        assert!(!is_download(&link, None));
+    }
+
+    #[test]
     fn rate_limit_allows_one_per_interval() {
         let limit = RateLimit::new();
         let t0 = Instant::now();
@@ -132,6 +166,7 @@ mod tests {
         let limit = RateLimit::new();
         assert!(!open_in_browser(
             &Url::parse("http://huggingface.co/").unwrap(),
+            None,
             &limit
         ));
         assert!(limit.allow(Instant::now()));

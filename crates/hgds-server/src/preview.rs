@@ -221,11 +221,7 @@ fn missing() -> ApiError {
 }
 
 fn storage_error(e: StorageError) -> ApiError {
-    match e {
-        // The share is not mounted: for a reader that is the same as not there.
-        StorageError::NotInitialized => ApiError::new(ErrorCode::StorageUnavailable, e.to_string()),
-        other => other.into(),
-    }
+    ApiError::reading(e)
 }
 
 /// An error of the parser. Errors of the operating system come from the storage.

@@ -149,6 +149,13 @@ async fn use_the_server(api: &Api) -> Vec<String> {
     // One good download and downloads that fail in different ways.
     let id = api.create_job(MODEL).await;
     api.wait_state(&id, "done").await;
+    // A download link: its token is the permission.
+    let (_, link) = status_json(api.post(&format!("/api/jobs/{id}/link"), json!({})).await).await;
+    let link = link["path"].as_str().unwrap().to_owned();
+    assert_eq!(api.get(&link).await.status(), 200);
+    assert_eq!(api.get(&format!("{link}x")).await.status(), 200);
+    assert_eq!(api.get(&format!("{link}/more")).await.status(), 404);
+    let link = link.split('/').nth(3).unwrap().to_owned();
     for (i, reply) in [Reply::Status(403), Reply::Status(500), Reply::Garbage]
         .into_iter()
         .enumerate()
@@ -182,6 +189,7 @@ async fn use_the_server(api: &Api) -> Vec<String> {
     .map(str::to_owned)
     .into_iter()
     .chain(tokens)
+    .chain([link])
     .collect()
 }
 

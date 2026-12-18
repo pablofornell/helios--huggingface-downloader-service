@@ -1,7 +1,7 @@
 // Every word the user can read or hear (screen reader) lives in this file.
 
 import type { AccessProfile, AccessStatus, FileState, Job, JobState, RepoKind, SortKey, StorageState, WaitReason } from './api/types';
-import { count, plural } from './format';
+import { bytes, count, plural } from './format';
 
 type ByKind = Record<RepoKind, string>;
 
@@ -105,6 +105,12 @@ export const S = {
       stalled: 'The file server is slow or gone. Downloads wait and continue by themselves.',
     },
     open: 'Open settings',
+    refresh: 'Refresh the free space',
+    refreshing: 'Measuring the free space',
+    /** For a screen reader, after a refresh that worked. */
+    refreshed: (free: string, total: string) => `Free space: ${free} of ${total}.`,
+    refreshedState: (state: string) => `Storage: ${state}.`,
+    refreshFailed: 'The free space was not refreshed',
   },
 
   connection: {
@@ -463,17 +469,72 @@ export const S = {
     files: (n: number) => plural(n, 'file'),
     copyPath: 'path',
     copyPathOf: (model: string) => `Copy path of ${model}`,
-    remove: (model: string) => `Remove ${model} from history`,
-    removeTitle: 'Remove from history?',
-    removeText: 'This only removes the entry from this list.',
-    removeStay: 'The files stay on the server:',
-    removeConfirm: 'Remove from history',
-    removed: 'Removed from history. The files are still on the server.',
+    remove: (model: string) => `Delete ${model} and its files`,
+    removeHint: 'Delete with its files',
+    removing: 'Deleting',
+    removingOf: (model: string) => `Deleting ${model}`,
+    removeTitle: 'Delete the files from the server?',
+    removeText: (model: string, files: number, size: string) =>
+      `HGDS deletes ${model} from the server for good: ${plural(files, 'file')}, ${size}. You cannot undo this.`,
+    removeShared: 'Another download uses the same folder. The files that it also has stay on the server.',
+    removeFolder: 'The files are in this folder:',
+    removeConfirm: 'Delete files',
+    removed: (model: string) => `${model} is deleted`,
+    /** Said when files left the disk. The file server tells the new free space late. */
+    removedText: (files: number, freed: number, kept: number) =>
+      [
+        files ? `${plural(files, 'file')} deleted, ${bytes(freed)} freed.` : 'No files were deleted.',
+        kept ? `${plural(kept, 'file')} ${kept === 1 ? 'stays' : 'stay'}, because another download in this folder uses ${kept === 1 ? 'it' : 'them'}.` : '',
+        freed ? 'The file server can take some seconds to show the new free space.' : '',
+      ]
+        .filter(Boolean)
+        .join(' '),
+    removedBefore: (model: string) => `${model} was already removed from the library`,
+    removeFailed: 'The files were not deleted',
+    /** `reason` is the message of the server. */
+    removeFailedText: (model: string, reason: string) => `${reason.replace(/[.\s]+$/, '')}. ${model} stays in the library, so you can try again.`,
+    /** For a storage that does not come back. */
+    removeEntryText: 'If this storage is gone for good, you can remove only the entry from the library. Files that are still there stay.',
+    removeEntry: 'Remove only the entry',
+    removeKeep: 'Keep',
+    removedEntry: (model: string) => `${model} is removed from the library. Its files were not deleted.`,
+    /** No answer came, so only the list will tell. */
+    removeUnclear: (model: string) => `It is not clear if ${model} is deleted`,
+    removeUnclearText: 'The server can still be working. The entry leaves the library when the files are gone. If it stays, try again.',
+    link: (model: string) => `Download ${model} to this computer`,
+    linkHint: 'Download to this computer',
     emptyTitle: 'Your library is empty',
     emptyText: 'Models and datasets appear here when their download is complete.',
     emptyAction: 'Go to Discover',
     preview: (model: string) => `Preview data of ${model}`,
     previewTitle: 'Preview data',
+  },
+
+  /** The dialog with a link to download a finished model or dataset from the server. */
+  link: {
+    title: 'Download to this computer',
+    close: 'Close',
+    preparing: 'Preparing the link',
+    ready: 'The link is ready.',
+    archive: (n: number) => `Archive with ${plural(n, 'file')}`,
+    single: 'One file',
+    download: 'Download',
+    anyone: (until: string) => `Anyone with this link can download it without a password until ${until}.`,
+    restart: 'It also stops when the server restarts.',
+    field: 'Link',
+    copyLink: 'link',
+    fastest: 'Fastest',
+    fastestText: 'aria2 in a terminal uses 16 connections at once and can resume.',
+    fastestField: 'aria2 command',
+    unpack: 'Unpack the archive',
+    unpackField: 'unpack command',
+    copyWhat: (what: string) => `Copy the ${what}`,
+    noCommand: 'The file name has unusual characters, so HGDS shows no command for a terminal.',
+    /** The message of the server follows. */
+    failedTitle: 'The link was not made',
+    failedText: 'HGDS could not read the files on the server.',
+    goneTitle: 'The files are not complete',
+    goneText: 'Some files are missing on the server, or a newer download replaced them. Use the newest entry, or download it again from Hugging Face.',
   },
 
   preview: {
@@ -526,7 +587,7 @@ export const S = {
     noParquetTitle: 'No Parquet files to show',
     noParquetText: 'This view shows complete Parquet files (.parquet and .pq). This download has none.',
     missingTitle: 'This download is not in the list',
-    missingText: 'It may have been removed from the history. Its files can still be on the server.',
+    missingText: 'It may have been deleted from the library.',
     toLibrary: 'Go to the library',
     filesFailed: 'The list of files did not load',
     null: 'null',

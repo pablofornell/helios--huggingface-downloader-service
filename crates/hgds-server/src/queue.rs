@@ -110,6 +110,15 @@ pub struct MoveFailure {
     pub message: String,
 }
 
+/// Answer of `DELETE /api/jobs/{id}?files=true`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemoveReport {
+    pub removed_files: usize,
+    /// Files that another job in the same folder needs.
+    pub kept_files: usize,
+    pub freed_bytes: u64,
+}
+
 /// Events for `GET /api/events`.
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -285,6 +294,41 @@ struct Inner {
     /// Held while a move checks, moves and updates one folder, and while a new job is
     /// saved: no job appears in a folder between the check and the update.
     placing: tokio::sync::Mutex<()>,
+    /// Repositories whose files are being deleted. One enters under `placing`; while it is
+    /// here it gets no new job and no move touches it. Not the folder: one folder can have
+    /// two names.
+    removing: Mutex<HashSet<(RepoKind, String)>>,
+}
+
+/// Keeps a repository in [`Inner::removing`].
+struct Removing {
+    inner: Arc<Inner>,
+    repo: (RepoKind, String),
+}
+
+impl Removing {
+    fn start(inner: &Arc<Inner>, repo: (RepoKind, String)) -> Result<Self, ApiError> {
+        if !lock(&inner.removing).insert(repo.clone()) {
+            return Err(being_removed());
+        }
+        Ok(Self {
+            inner: Arc::clone(inner),
+            repo,
+        })
+    }
+}
+
+impl Drop for Removing {
+    fn drop(&mut self) {
+        lock(&self.inner.removing).remove(&self.repo);
+    }
+}
+
+fn being_removed() -> ApiError {
+    ApiError::new(
+        ErrorCode::InvalidState,
+        "The files of this repository are being deleted. Try again soon.",
+    )
 }
 
 /// Handle of the download engine. Cheap to clone. The methods that are not async
@@ -324,6 +368,7 @@ impl Queue {
             tasks: Mutex::default(),
             folders: Arc::default(),
             placing: tokio::sync::Mutex::new(()),
+            removing: Mutex::default(),
         });
         let tasks = vec![
             engine.spawn(schedule(Arc::clone(&inner))),
@@ -434,6 +479,9 @@ impl Queue {
             check_repo_path(&folder)?;
             job.destination = format!("{}/{folder}", root.trim_end_matches('/'));
             job.root = root;
+            if lock(&q.inner.removing).contains(&(job.kind, job.model_id.clone())) {
+                return Err(being_removed());
+            }
             q.inner.db.insert_job(&job)?;
             q.inner.emit_job(&job.id);
             q.inner.wake_scheduler.notify_one();
@@ -450,6 +498,16 @@ impl Queue {
 
     pub fn get(&self, id: &str) -> Result<JobDetail, ApiError> {
         self.inner.detail(id)?.ok_or_else(ApiError::not_found)
+    }
+
+    /// Whether a later job replaced files of this one.
+    pub(crate) fn replaced(&self, id: &str) -> Result<bool, ApiError> {
+        Ok(self.inner.db.job_replaced(id)?)
+    }
+
+    /// The stored job, without its files and live numbers.
+    pub(crate) fn get_row(&self, id: &str) -> Result<Option<JobRow>, ApiError> {
+        Ok(self.inner.db.get_job(id)?)
     }
 
     pub fn pause(&self, id: &str) -> Result<Job, ApiError> {
@@ -490,6 +548,67 @@ impl Queue {
         }
         inner.wake_cleaner.notify_one();
         Ok(())
+    }
+
+    /// Deletes the files of a done job and then the job. It goes on when the client goes
+    /// away. After an error the job is still there, so that the user can try again.
+    pub async fn delete_with_files(&self, id: String) -> Result<RemoveReport, ApiError> {
+        let me = self.clone();
+        tokio::spawn(async move { me.remove_files(id).await })
+            .await
+            .map_err(ApiError::internal)?
+    }
+
+    async fn remove_files(&self, id: String) -> Result<RemoveReport, ApiError> {
+        let inner = &self.inner;
+        // No job is made and no folder moves between the look and the mark.
+        let placing = inner.placing.lock().await;
+        let job = id.clone();
+        let plan = self
+            .run(move |q| match q.inner.db.job_removal(&job)? {
+                Some(plan) => Ok(plan),
+                None => Err(q.refused(&job)?),
+            })
+            .await?;
+        let _removing = Removing::start(inner, (plan.kind, plan.model_id))?;
+        drop(placing);
+
+        let folder = job_folder(&plan.root, &plan.destination)?.to_owned();
+        let (root, files, needed) = (plan.root.clone(), plan.files, plan.needed);
+        let removed = inner
+            .storage
+            .run_long(&id, &plan.root, &inner.shutdown, move |s, ctl| {
+                s.remove_files(ctl, &root, &folder, &files, &needed)
+            })
+            .await;
+        // Also after an error: some files may be gone.
+        inner.wake_monitor.notify_one();
+        let removed = removed.map_err(|e| {
+            tracing::warn!(job = id, error = %e, "cannot delete the files of a job");
+            ApiError::reading(e)
+        })?;
+        tracing::info!(
+            job = id,
+            files = removed.files,
+            bytes = removed.bytes,
+            "the files of a job are deleted"
+        );
+        self.run(move |q| match q.delete(&id) {
+            // Someone removed the entry in the meantime.
+            Err(e) if e.code == ErrorCode::NotFound => Ok(()),
+            other => other,
+        })
+        .await?;
+        Ok(RemoveReport {
+            removed_files: removed.files,
+            kept_files: removed.kept,
+            freed_bytes: removed.bytes,
+        })
+    }
+
+    /// A signal that ends long storage calls when the server stops.
+    pub(crate) fn stopping(&self) -> &CancellationToken {
+        &self.inner.shutdown
     }
 
     fn change(&self, id: &str, from: &[JobState], to: JobState) -> Result<Job, ApiError> {
@@ -655,6 +774,10 @@ impl Queue {
         let db_error = |e: ApiError| StorageError::Failed(e.message);
         let _placing = self.inner.placing.lock().await;
         let destination = format!("{}/{}", root.trim_end_matches('/'), folder.model_id);
+        let repo = (RepoKind::Dataset, folder.model_id.clone());
+        if lock(&self.inner.removing).contains(&repo) {
+            return Ok(false);
+        }
         let (old, new) = (folder.destination.clone(), destination.clone());
         let in_use = self
             .run(move |q| Ok(q.inner.db.unfinished_at(&[&old, &new])?))

@@ -282,7 +282,7 @@ test('only downloads with Parquet files offer a preview', async ({ page }) => {
   const rows = page.getByTestId('library').getByRole('listitem');
   for (const name of ['quiz-mini (dataset)', 'fjord/rerank-fjord-m']) {
     const row = rows.filter({ hasText: name.replace(' (dataset)', '') });
-    await expect(row.getByRole('button', { name: /^Remove/ })).toBeVisible();
+    await expect(row.getByRole('button', { name: /^Delete/ })).toBeVisible();
     await expect(row.getByRole('link', { name: /^Preview data of/ })).toHaveCount(0);
   }
   await expect(page.getByRole('link', { name: `Preview data of ${MIX}` })).toBeVisible();
@@ -303,6 +303,7 @@ test('no Parquet files and a job that is gone', async ({ page }) => {
 
   await open(page, '#/library/job-999/data', 'preview');
   await expect(page.getByRole('heading', { name: 'This download is not in the list' })).toBeVisible();
+  await expect(page.getByText('It may have been deleted from the library.')).toBeVisible();
 });
 
 test('storage that is offline shows its error', async ({ page }) => {

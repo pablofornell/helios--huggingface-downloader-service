@@ -169,7 +169,9 @@ nas.lan:/export/models  /mnt/models-share  nfs  rw,hard,nofail,_netdev,x-systemd
 - **Bad data.** If the check fails, HGDS deletes the partial file and downloads it again once. If the second try also fails, the file fails with `hash_mismatch`.
 - **Pause and resume.** Pausing keeps all partial files. Resuming continues the job.
 - **Cancel.** Cancelling deletes the partial files of that job, in the background. Files that were already complete stay in their folder.
-- **Delete.** Deleting a finished, failed or cancelled job removes it from the list. Downloaded files stay. The temporary folder of a failed job is removed.
+- **Delete.** Deleting a model or a dataset in the library deletes its files from the storage too. Files that another download in the same folder needs stay, and so do files that are not in the list of the download. If the storage fails, the entry stays and you can try again. Removing a failed or cancelled job from the downloads list keeps its finished files; the temporary folder of a failed job is removed.
+- **Free space.** HGDS measures the free space every 15 seconds, and when you select the refresh button. A file server can need some seconds to free the space of deleted files. If you delete files with a file manager, they can go to a trash folder on the share (`.Trash-1000` or `#recycle`). They use space until you empty it.
+- **Download to your computer.** A finished download has a link in the library. One file comes as it is, more files come as one `.tar`. The link works in every browser and download program, can resume, and can use many connections. For the highest speed use `aria2c -x 16 -s 16 -k 16M '<link>'`.
 - **Power cut.** The last changes to the download list can be lost, usually from the last 30 seconds or so. A download that you just cancelled can start again. Downloaded files are not affected.
 - **Storage problems.** If the folder or its marker is gone, the job waits and continues when the storage returns.
 - **Space.** If the disk is full, the file fails with `insufficient_space`.
@@ -205,7 +207,7 @@ Use it:
 3. Log in with `HGDS_PASSWORD`.
 4. To use another server, choose the change-server item in the menu.
 
-Links to huggingface.co open in your browser. The app refuses other links. It only connects to the saved server. It refuses the host name `tauri.localhost` and its subdomains, which the app uses for its own pages on some systems.
+Links to huggingface.co open in your browser, and so do downloads from the server. The app refuses other links. It only connects to the saved server. It refuses the host name `tauri.localhost` and its subdomains, which the app uses for its own pages on some systems.
 
 ## HTTPS
 
@@ -233,6 +235,7 @@ This example is not tested here. Check it with `caddy validate` before you use i
 - Use a long `HGDS_PASSWORD` of letters and digits. The installer generates a 32-character one.
 - `/etc/hgds/hgds.env` is readable by root only (mode 0600). systemd reads it for the service. It holds the password and `HF_TOKEN`.
 - A token saved in the web interface is in the file `hf_token` in the data folder (mode 0600), not in the database. HGDS checks it with Hugging Face before it saves it.
+- A download link works without the password, for 24 hours or until the server restarts. Give it only to people who may have the files.
 - HGDS never returns a token. The API only says whether one is set, where it comes from, and the account name.
 - The answers for access forms (name, email, and so on) are in the database, not encrypted. They leave the server only when you send a form.
 - Five wrong passwords per minute from one address give `429`.

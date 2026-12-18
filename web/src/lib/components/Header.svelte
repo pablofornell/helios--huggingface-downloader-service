@@ -45,13 +45,13 @@
     <button
       type="button"
       onclick={onpalette}
-      class="ml-auto flex h-9 items-center gap-2 rounded-ctl border border-line px-2.5 text-sm text-ink-3 hover:border-line-strong hover:text-ink-2 md:ml-2 lg:w-52 xl:w-60"
+      class="ml-auto flex h-9 items-center gap-2 rounded-ctl border border-line px-2.5 text-sm text-ink-3 hover:border-line-strong hover:text-ink-2 md:ml-2 xl:w-60"
       aria-keyshortcuts={mac ? 'Meta+K' : 'Control+K'}
       aria-label={S.nav.openPalette}
     >
       <Search size={16} aria-hidden="true" />
-      <span class="hidden lg:inline">{S.nav.openPalette}</span>
-      <kbd class="ml-auto hidden rounded border border-line bg-sunk px-1.5 font-sans text-2xs lg:inline" aria-hidden="true">{mac ? S.palette.keys.command : S.palette.keys.ctrl} {S.palette.keys.k}</kbd>
+      <span class="hidden xl:inline">{S.nav.openPalette}</span>
+      <kbd class="ml-auto hidden rounded border border-line bg-sunk px-1.5 font-sans text-2xs xl:inline" aria-hidden="true">{mac ? S.palette.keys.command : S.palette.keys.ctrl} {S.palette.keys.k}</kbd>
     </button>
 
     <nav aria-label={S.nav.label} class="hidden md:ml-auto md:block">

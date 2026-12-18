@@ -11,6 +11,7 @@
 //! lose the last changes, always from the end, never in the middle. What was lost
 //! must not matter for the files: see [`Db::set_job_state`].
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -271,6 +272,19 @@ pub struct DatasetFolder {
     pub jobs: Vec<String>,
     /// An unfinished job uses this folder or the one it would move to.
     pub blocked: bool,
+}
+
+/// The files to delete with a finished job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRemoval {
+    pub kind: RepoKind,
+    pub model_id: String,
+    pub root: String,
+    pub destination: String,
+    /// Sorted.
+    pub files: Vec<String>,
+    /// The files that other jobs need, by the folder of those jobs.
+    pub needed: HashMap<String, HashSet<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -830,6 +844,70 @@ impl Db {
         }
         tx.commit()?;
         Ok(true)
+    }
+
+    /// Whether a later job replaced a file of this job with other content.
+    pub fn job_replaced(&self, id: &str) -> Result<bool, DbError> {
+        Ok(self.lock().query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM jobs me
+                 JOIN jobs j ON j.destination = me.destination AND j.seq > me.seq
+                 JOIN job_files theirs ON theirs.job_id = j.id AND theirs.state IN ('done','skipped')
+                 JOIN job_files mine ON mine.job_id = me.id AND mine.path = theirs.path
+                 WHERE me.id = ?1
+                   AND (mine.blob_id <> theirs.blob_id OR mine.sha256 <> theirs.sha256))",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// What to delete with a done job. `None` when there is no such job, or when it is in
+    /// another state. The other jobs of the same repository can use the same folder, also
+    /// under another name; cancelled jobs need nothing.
+    pub fn job_removal(&self, id: &str) -> Result<Option<JobRemoval>, DbError> {
+        let conn = self.lock();
+        let Some((root, destination, kind, model_id)) = conn
+            .query_row(
+                "SELECT root, destination, kind, model_id FROM jobs WHERE id = ?1 AND state = 'done'",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, RepoKind>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let mut stmt = conn.prepare(
+            "SELECT j.destination, f.path FROM jobs j JOIN job_files f ON f.job_id = j.id
+             WHERE (j.destination = ?1 OR (j.kind = ?3 AND j.model_id = ?4))
+               AND j.id <> ?2 AND j.state <> 'cancelled'",
+        )?;
+        let mut needed: HashMap<String, HashSet<String>> = HashMap::new();
+        for row in stmt.query_map(params![destination, id, kind, model_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (folder, path) = row?;
+            needed.entry(folder).or_default().insert(path);
+        }
+        let mut stmt =
+            conn.prepare("SELECT path FROM job_files WHERE job_id = ?1 ORDER BY path")?;
+        let files = stmt
+            .query_map([id], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(Some(JobRemoval {
+            kind,
+            model_id,
+            root,
+            destination,
+            files,
+            needed,
+        }))
     }
 
     /// The folders of finished (done or cancelled) dataset jobs whose root is not

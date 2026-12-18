@@ -3,6 +3,8 @@ import type {
   AccessAnswers,
   AccessProfile,
   AuthorProfile,
+  DeleteFilesResult,
+  DownloadLink,
   ErrorCode,
   Job,
   JobAction,
@@ -77,7 +79,7 @@ const LIMIT = {
   storage: 60_000,
   /** The server asks Hugging Face, which can be slow or ask to wait. */
   hub: 90_000,
-  /** The server moves whole datasets, maybe from one share to another. */
+  /** The server moves, deletes or checks whole datasets, with many files on a network share. */
   move: 30 * 60_000,
 } as const;
 
@@ -190,7 +192,14 @@ export const api = {
     request<JobDetail>('POST', '/jobs', { body: { ...job, kind: other(job.kind) }, limit: LIMIT.hub }),
   jobAction: (id: string, action: JobAction) =>
     request<Job>('POST', `/jobs/${encodeURIComponent(id)}/${action}`),
+  /** Removes the entry only. Finished files stay. */
   deleteJob: (id: string) => request<void>('DELETE', `/jobs/${encodeURIComponent(id)}`),
+  /** Deletes the files of a finished download, then its entry. After an error the entry is still there. */
+  deleteJobFiles: (id: string) =>
+    request<DeleteFilesResult>('DELETE', `/jobs/${encodeURIComponent(id)}?files=true`, { limit: LIMIT.move }),
+  /** The server checks every file first, so it can take its time. */
+  downloadLink: (id: string, signal?: AbortSignal) =>
+    request<DownloadLink>('POST', `/jobs/${encodeURIComponent(id)}/link`, { signal, limit: LIMIT.move }),
   /** Rows of a Parquet file of a job. The server reads the network share, so it can take its time. */
   preview: (id: string, path: string, offset: number, limit: number, signal?: AbortSignal) =>
     request<Preview>('GET', `/jobs/${encodeURIComponent(id)}/preview?${new URLSearchParams({ path, offset: String(offset), limit: String(limit) })}`, {
@@ -216,7 +225,9 @@ export const api = {
     request<Access>('POST', '/access', { body: { kind: other(kind), id: form.id, form_id: form.form_id, answers }, limit: LIMIT.hub }),
 
   storage: () => request<Storage>('GET', '/storage'),
-  testStorage: (path: string) => 
+  /** The server measures the free space now. */
+  refreshStorage: () => request<Storage>('POST', '/storage/refresh', { limit: LIMIT.storage }),
+  testStorage: (path: string) =>
     request<StorageTest>('POST', '/storage/test', { body: { path }, limit: LIMIT.storage }),
   initializeStorage: (path: string) =>
     request<StorageTest>('POST', '/storage/initialize', { body: { path }, limit: LIMIT.storage }),

@@ -1,7 +1,7 @@
 # HGDS API contract
 
 JSON uses snake_case. Times are RFC 3339 UTC strings. Sizes are bytes (integers below 2^53).
-Except `POST /api/login` and `GET /api/health`, every `/api/*` route needs the session cookie
+Except `POST /api/login`, `GET /api/health` and `GET /api/download/...`, every `/api/*` route needs the session cookie
 (`hgds_session`, HttpOnly, SameSite=Strict), else `401 unauthorized`. A route with a method that
 it does not have, and an unknown `/api/*` path, give `404 not_found`. Every `/api/*` answer has
 `Cache-Control: no-store`.
@@ -89,6 +89,25 @@ Optional `task` (Hub pipeline tag) and `library` (Hub tag, for example `gguf`, `
 - `GET /api/jobs/{id}` -> `JobDetail`
 - `POST /api/jobs/{id}/pause` (queued, running) · `resume` (paused) · `retry` (failed) · `cancel` (queued, running, paused, failed) -> 200 `Job`; otherwise 409 `invalid_state`. `cancel` deletes the partial files of that job (its temporary folder, in the background). Files that were already complete stay in the model folder.
 - `DELETE /api/jobs/{id}` (done, failed, cancelled) -> 204; model files stay. A failed job's temporary folder is removed.
+- `DELETE /api/jobs/{id}?files=true` (done only, else 409 `invalid_state`) -> 200 `{"removed_files":12,"kept_files":0,"freed_bytes":123}`. Deletes the files of the job from the storage, then the folders that are empty after that, then the job.
+  - Only files that the job lists are deleted, also when they were there before the download. A file that another job in the same folder lists stays (`kept_files`), except when that job was cancelled. The folder can have another name there (a link, or a second mount). Other files in the folder stay too.
+  - A file that is already gone is not an error. A symlink is removed, never followed; a linked folder gives 400 `invalid_path`.
+  - On an error, for example 503 `storage_unavailable`, the job stays, and the same request can finish the work. The message says what failed.
+  - While it runs, a new job and a second deletion for the same repository give 409 `invalid_state`. It goes on when the client goes away. It can take minutes when there are many files. Downloads that use a link of the job end first.
+
+## Download links
+
+`POST /api/jobs/{id}/link` `{}` (done only, else 409 `invalid_state`) -> 200
+
+```json
+{"path":"/api/download/<64 hex>/org--name.tar","name":"org--name.tar","size":16400000000,"archive":true,"expires_at":"2026-01-02T00:00:00Z"}
+```
+
+- The link needs no session: whoever has it can download these files. It works for 24 hours and until the server stops. A second request for the same job gives the same link, with the full time again, as long as its files did not change. Its token is never logged.
+- A job with one file gives that file (`archive` is false). Other jobs give an uncompressed tar with one folder, named as the folder of the job. `name` has only ASCII letters, digits, `.`, `_` and `-`.
+- The server checks first that each file is there with its size, and that no later download replaced it. Else 404 `not_found`.
+
+`GET` or `HEAD /api/download/{token}/{name}` -> 200, or 206 for one `Range`. The bytes are the same for every request, also in a tar, so a download can continue and can use many connections. `If-Range` takes the `ETag`. Several ranges in one request give 200 with everything. A range after the end gives 416. An unknown or expired token, or a deleted job, gives 404 `not_found`. At most 64 downloads are sent at the same time, else 503 `storage_unavailable` with `Retry-After`. When a file was replaced after the link was made, the answer is 404, or the connection breaks if the answer has started. The connection also breaks when the client reads nothing for 5 minutes: it can continue with a `Range`.
 
 ## Settings and storage
 
@@ -127,6 +146,8 @@ The saved token is in the file `hf_token` (mode 0600) in the data folder, never 
 `filesystem` is a short name such as `nfs` (NFS 3 and 4 both), `cifs`, `ext4` or `tmpfs`. `filesystem`, `free_bytes`, `total_bytes` may be null. A failed write test gives `writable:false` with `message`.
 `POST /api/storage/initialize` `{"path":"/mnt/models"}` -> same shape, `initialized:true`. The folder must exist; it is never created.
 `GET /api/storage` -> `{"state":"ok|not_configured|not_initialized|unavailable|stalled","path":null,"free_bytes":null,"total_bytes":null,"reserve_bytes":5368709120,"message":null}` (the download folder)
+
+The server measures the space every 15 seconds. `POST /api/storage/refresh` `{}` measures it now -> same shape as `GET /api/storage`. The number comes from the file server, which can need some seconds after a deletion.
 
 `POST /api/storage/move-datasets` `{}` -> 200
 

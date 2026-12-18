@@ -6,6 +6,7 @@ mod auth;
 mod common;
 mod datasets;
 mod events;
+mod files;
 mod hub;
 mod jobs;
 mod moves;

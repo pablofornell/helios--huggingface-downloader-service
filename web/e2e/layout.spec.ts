@@ -27,11 +27,12 @@ const screens: [string, string][] = [
   ['#/downloads', 'default'],
   ['#/downloads', 'waiting-storage'],
   ['#/library', 'default'],
+  ['#/library', 'preview'],
   ['#/settings', 'default'],
   ['#/settings', 'first-run'],
 ];
 
-for (const width of [360, 768, 1024, 1440, 2200]) {
+for (const width of [360, 768, 1024, 1280, 1440, 2200]) {
   test(`no horizontal overflow at ${width}px`, async ({ page }) => {
     test.setTimeout(150_000);
     await page.setViewportSize({ width, height: 800 });

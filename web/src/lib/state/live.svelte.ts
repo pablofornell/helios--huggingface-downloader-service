@@ -1,7 +1,7 @@
 import { untrack } from 'svelte';
 import { api, ApiError } from '../api/client';
 import { connectEvents } from '../api/events';
-import type { Job, JobAction, JobDetail, JobFile, Storage } from '../api/types';
+import type { DeleteFilesResult, Job, JobAction, JobDetail, JobFile, Storage } from '../api/types';
 import { repoKey } from '../modelref';
 import { explain, repoLabel, S } from '../strings';
 import { href } from './router.svelte';
@@ -9,6 +9,8 @@ import { toasts } from './toasts.svelte';
 
 const UNFINISHED = new Set(['queued', 'running', 'paused']);
 const HISTORY = 60;
+/** Counts the news about the storage in `#jobEvents`. Never the id of a job. */
+const STORAGE = '(storage)';
 
 /** Jobs and storage, kept current by the event stream. */
 class Live {
@@ -25,13 +27,15 @@ class Live {
   epoch = $state(0);
   /** Ids with a request in flight. */
   busy = $state.raw<ReadonlySet<string>>(new Set());
+  /** The server measures the free space now. */
+  measuring = $state(false);
   /** Total speed, one value per second. */
   speeds = $state.raw<number[]>([]);
 
   #disconnect: (() => void) | null = null;
   #sampler: ReturnType<typeof setInterval> | undefined;
   #lostTimer: ReturnType<typeof setTimeout> | undefined;
-  /** How many events arrived, in total and per job. See `#unseen`. */
+  /** How many events arrived, in total, per job and about the storage. See `#unseen`. */
   #events = 0;
   #jobEvents = new Map<string, number>();
 
@@ -60,7 +64,7 @@ class Live {
       },
       probe: () => this.refresh(),
       onSnapshot: ({ jobs, storage }) => {
-        this.#count();
+        this.#count(STORAGE);
         this.#replace(jobs, storage);
       },
       onJob: (job) => {
@@ -72,7 +76,7 @@ class Live {
         this.#drop(id);
       },
       onStorage: (storage) => {
-        this.#count();
+        this.#count(STORAGE);
         this.storage = storage;
       },
     });
@@ -133,6 +137,33 @@ class Live {
       if (error.status === 401) return false;
       this.error = error;
       return true;
+    }
+  }
+
+  /**
+   * Asks the server to measure the free space now, for every button that does this.
+   * Returns the new state, or null if there is none: it runs already, or it failed.
+   */
+  async measureStorage(): Promise<Storage | null> {
+    if (this.measuring) return null;
+    this.measuring = true;
+    const stream = this.#disconnect;
+    // Only news about the storage is newer. Jobs send events all the time.
+    const current = this.#unseen(STORAGE);
+    try {
+      const storage = await api.refreshStorage();
+      if (stream !== this.#disconnect) return null; // Signed out, maybe in again.
+      if (current()) this.storage = storage;
+      return this.storage;
+    } catch (error) {
+      if (!(error instanceof ApiError)) throw error;
+      if (error.code !== 'unauthorized' && stream === this.#disconnect) {
+        const { title, text } = explain(error.code);
+        toasts.show({ kind: 'error', title: S.storage.refreshFailed, text: `${title}. ${text}` });
+      }
+      return null;
+    } finally {
+      this.measuring = false;
     }
   }
 
@@ -215,7 +246,44 @@ class Live {
     });
   }
 
-  async #run(id: string, task: () => Promise<void>): Promise<boolean> {
+  /**
+   * Deletes the files and the entry. Returns null if that failed, or if the entry was gone before.
+   * `refused` gets the reason when the server answered that it did not delete the files.
+   */
+  async deleteFiles(job: Job, refused: (reason: string) => void): Promise<DeleteFilesResult | null> {
+    const name = repoLabel(job.kind, job.model_id);
+    const stream = this.#disconnect;
+    let result: DeleteFilesResult | null = null;
+    await this.#run(
+      job.id,
+      async () => {
+        const answer = await api.deleteJobFiles(job.id);
+        if (stream !== this.#disconnect) return; // Signed out, maybe in again.
+        result = answer;
+        this.#drop(job.id);
+      },
+      (error) => {
+        if (stream !== this.#disconnect) return;
+        if (error.code === 'not_found') {
+          this.#drop(job.id);
+          toasts.show({ kind: 'info', title: S.library.removedBefore(name) });
+          return;
+        }
+        // The page or a proxy gave up waiting. The server can still do it, or it did.
+        if (error.status === 0 || error.code === 'bad_response') {
+          if (!this.jobs.some((other) => other.id === job.id)) toasts.show({ kind: 'ok', title: S.library.removed(name) });
+          else toasts.show({ kind: 'error', title: S.library.removeUnclear(name), text: `${explain(error.code).title}. ${S.library.removeUnclearText}` });
+          return;
+        }
+        // One code has many causes, such as no permission. Only the message of the server tells which.
+        refused(error.message);
+      },
+    );
+    return result;
+  }
+
+  /** `failed` tells the user about an error in other words. */
+  async #run(id: string, task: () => Promise<void>, failed?: (error: ApiError) => void): Promise<boolean> {
     if (this.busy.has(id)) return false;
     this.busy = new Set([...this.busy, id]);
     try {
@@ -224,8 +292,8 @@ class Live {
     } catch (error) {
       if (!(error instanceof ApiError)) throw error;
       if (error.code === 'unauthorized') return false; // The login screen explains it.
-      const { title, text } = explain(error.code);
-      toasts.show({ kind: 'error', title, text });
+      if (failed) failed(error);
+      else toasts.show({ kind: 'error', ...explain(error.code) });
       // The list here may be behind the server.
       if (error.code === 'invalid_state' || error.code === 'not_found') void this.refresh();
       return false;

@@ -2,7 +2,8 @@
 //!
 //! The window first shows the bundled setup page (local origin), asks for the server
 //! address, saves it and navigates there. Only the local pages can call app commands.
-//! Links to huggingface.co go to the system browser; every other link is refused.
+//! Links to huggingface.co and downloads from the server go to the system browser; every
+//! other link is refused.
 
 mod config;
 mod external;
@@ -15,8 +16,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::webview::NewWindowResponse;
 use tauri::webview::PageLoadEvent;
+use tauri::webview::{DownloadEvent, NewWindowResponse};
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use url::Url;
 
@@ -272,19 +273,24 @@ pub fn run() {
             let nav_app = app.handle().clone();
             let load_state = state.clone();
             let window_state = state.clone();
+            let download_state = state.clone();
             WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::External(initial))
                 .title("HGDS")
                 .inner_size(1200.0, 800.0)
                 .min_inner_size(480.0, 420.0)
                 .on_navigation(move |url| {
-                    let allowed =
-                        is_allowed(url, &nav_state.local_base, nav_state.server().as_ref());
+                    let server = nav_state.server();
+                    if external::is_download(url, server.as_ref()) {
+                        external::open_in_browser(url, server.as_ref(), &nav_state.browser_limit);
+                        return false;
+                    }
+                    let allowed = is_allowed(url, &nav_state.local_base, server.as_ref());
                     if !allowed {
                         eprintln!(
                             "hgds-desktop: navigation to {} denied",
                             url.origin().ascii_serialization()
                         );
-                        external::open_in_browser(url, &nav_state.browser_limit);
+                        external::open_in_browser(url, server.as_ref(), &nav_state.browser_limit);
                         // While the saved server is still loading, a denied navigation is
                         // most likely its redirect: tell the user instead of hanging.
                         if nav_state.connect.finish_any() {
@@ -319,8 +325,22 @@ pub fn run() {
                 // Links that open a new window (target=_blank, window.open) are refused
                 // inside the app; huggingface.co ones open in the system browser.
                 .on_new_window(move |url, _| {
-                    external::open_in_browser(&url, &window_state.browser_limit);
+                    let server = window_state.server();
+                    external::open_in_browser(&url, server.as_ref(), &window_state.browser_limit);
                     NewWindowResponse::Deny
+                })
+                // The window itself saves no files. Some systems report a download here and
+                // not as a navigation; the rate limit stops a second launch for the same click.
+                .on_download(move |_, event| {
+                    if let DownloadEvent::Requested { url, .. } = event {
+                        let server = download_state.server();
+                        external::open_in_browser(
+                            &url,
+                            server.as_ref(),
+                            &download_state.browser_limit,
+                        );
+                    }
+                    false
                 })
                 .build()?;
 

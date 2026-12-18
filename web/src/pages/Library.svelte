@@ -4,6 +4,7 @@
   import FolderCheck from '@lucide/svelte/icons/folder-check';
   import ListFilter from '@lucide/svelte/icons/list-filter';
   import ArrowDownUp from '@lucide/svelte/icons/arrow-down-up';
+  import MonitorDown from '@lucide/svelte/icons/monitor-down';
   import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
   import Search from '@lucide/svelte/icons/search';
   import Table2 from '@lucide/svelte/icons/table-2';
@@ -11,14 +12,16 @@
   import { onDestroy, untrack } from 'svelte';
   import { removeFromLibrary } from '../lib/actions';
   import { ApiError } from '../lib/api/client';
-  import type { RepoKind } from '../lib/api/types';
+  import type { Job, RepoKind } from '../lib/api/types';
   import CopyButton from '../lib/components/CopyButton.svelte';
   import EmptyState from '../lib/components/EmptyState.svelte';
   import ErrorState from '../lib/components/ErrorState.svelte';
   import FilterSelect from '../lib/components/FilterSelect.svelte';
   import FirstRun from '../lib/components/FirstRun.svelte';
   import KindTag from '../lib/components/KindTag.svelte';
+  import LinkDialog from '../lib/components/LinkDialog.svelte';
   import ModelName from '../lib/components/ModelName.svelte';
+  import Spinner from '../lib/components/Spinner.svelte';
   import { bytes, fullDate, relative, shortCommit } from '../lib/format';
   import {
     activeFilters,
@@ -57,6 +60,8 @@
   let text = $state(readLibraryQuery(router.route.params).q);
   let typed = readLibraryQuery(router.route.params).q;
   let open = $state(false);
+  /** The download that the dialog makes a link for. */
+  let linked = $state.raw<Job | null>(null);
   let input = $state<HTMLInputElement>();
   let timer: ReturnType<typeof setTimeout>;
 
@@ -273,23 +278,38 @@
   {:else}
     <ul class={['card divide-y divide-line', tools ? 'mt-3' : 'mt-5']} data-testid="library">
       {#each shown as job (job.id)}
-        <li class="grid items-center gap-x-6 gap-y-2 px-4 py-3 lg:grid-cols-[minmax(0,1fr)_7rem_7rem_auto]">
-          <div class="min-w-0">
+        {@const name = repoLabel(job.kind, job.model_id)}
+        {@const deleting = live.busy.has(job.id)}
+        <li class="grid items-center gap-x-6 gap-y-1.5 px-4 py-3 sm:grid-cols-[minmax(0,1fr)_auto] lg:grid-cols-[minmax(0,1fr)_7rem_7rem_auto]" aria-busy={deleting}>
+          <div class={['fade min-w-0', deleting && 'opacity-55']}>
             <h2 class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[0.95rem] leading-snug [overflow-wrap:anywhere]"><a class="min-w-0 rounded hover:underline" href={href.repo(job.kind, job.model_id, job.revision)}><ModelName id={job.model_id} /></a><KindTag kind={job.kind} class="min-h-5.5! text-xs!" /></h2>
             <p class="mt-0.5 flex items-start gap-1.5 text-ink-2">
               <FolderCheck size={15} class="mt-0.5 shrink-0 text-ok" aria-hidden="true" />
               <span class="sr-only">{S.library.location}: </span><span class="font-mono text-xs [overflow-wrap:anywhere]">{job.destination}</span>
             </p>
           </div>
-          <div class="nums flex flex-wrap gap-x-3 text-sm text-ink-2 lg:contents">
-          <p class="max-lg:flex max-lg:gap-3 lg:text-sm"><span class="block font-semibold text-ink">{bytes(job.total_bytes)}</span><span class="block">{S.library.files(job.file_count)}</span></p>
-          <p class="max-lg:flex max-lg:gap-3 lg:text-sm lg:text-ink-2"><span class="block font-mono text-xs leading-5" title="{job.revision}@{job.commit}"><span class="sr-only">{S.library.commit} </span>{shortCommit(job.commit)}</span><span class="block" title={fullDate(job.finished_at)}>{relative(job.finished_at)}</span></p>
+          <div class={['fade nums flex flex-wrap gap-x-3 text-sm text-ink-2 sm:max-lg:row-start-2 lg:contents', deleting && 'opacity-55']}>
+            <p class={['fade max-lg:flex max-lg:gap-3', deleting && 'lg:opacity-55']}><span class="block font-semibold text-ink">{bytes(job.total_bytes)}</span><span class="block">{S.library.files(job.file_count)}</span></p>
+            <p class={['fade max-lg:flex max-lg:gap-3', deleting && 'lg:opacity-55']}><span class="block font-mono text-xs leading-5" title="{job.revision}@{job.commit}"><span class="sr-only">{S.library.commit} </span>{shortCommit(job.commit)}</span><span class="block" title={fullDate(job.finished_at)}>{relative(job.finished_at)}</span></p>
           </div>
-          <div class="flex items-center gap-1 max-lg:-ml-2.5">
-            {#if job.parquet_count > 0}<a class="btn btn-ghost btn-icon btn-sm" href={href.data(job.id)} aria-label={S.library.preview(repoLabel(job.kind, job.model_id))} title={S.library.previewTitle}><Table2 size={16} aria-hidden="true" /></a>
-            {:else}<span class="hidden w-8 shrink-0 lg:block" aria-hidden="true"></span>{/if}
-            <CopyButton text={job.destination} label={S.library.copyPathOf(repoLabel(job.kind, job.model_id))} visible={S.common.copyOf(S.library.copyPath)} />
-            <button type="button" class="btn btn-ghost btn-icon btn-sm" disabled={live.busy.has(job.id)} aria-label={S.library.remove(repoLabel(job.kind, job.model_id))} title={S.library.removeConfirm} onclick={() => removeFromLibrary(job)}><Trash2 size={16} aria-hidden="true" /></button>
+          <div class="relative flex items-center gap-1 max-sm:-mx-2.5 sm:max-lg:row-span-2 sm:max-lg:row-start-1 sm:max-lg:col-start-2" data-testid="row-actions">
+            <!-- Hidden while the files are deleted, so the row keeps its size. -->
+            <div class={['flex items-center gap-1', deleting && 'invisible']}>
+              {#if job.parquet_count > 0}<a class="btn btn-ghost btn-icon btn-sm max-sm:size-10" href={href.data(job.id)} aria-label={S.library.preview(name)} title={S.library.previewTitle}><Table2 size={17} aria-hidden="true" /></a>
+              {:else}<span class="hidden w-8 shrink-0 sm:block" aria-hidden="true"></span>{/if}
+              <button type="button" class="btn btn-ghost btn-icon btn-sm max-sm:size-10" aria-label={S.library.link(name)} title={S.library.linkHint} onclick={() => (linked = job)}><MonitorDown size={17} aria-hidden="true" /></button>
+              <CopyButton text={job.destination} label={S.library.copyPathOf(name)} class="max-sm:size-10" />
+            </div>
+            {#if deleting}<p class="absolute inset-y-0 right-11 flex items-center text-sm font-semibold text-ink-2 max-sm:right-12" aria-hidden="true">{S.library.removing}</p>{/if}
+            <!-- Not `disabled`: the keyboard focus stays here while the server works. -->
+            <button
+              type="button"
+              class="btn btn-ghost btn-icon btn-sm max-sm:ml-auto max-sm:size-10 hover:not-aria-disabled:text-danger aria-disabled:opacity-100!"
+              aria-disabled={deleting}
+              aria-label={deleting ? S.library.removingOf(name) : S.library.remove(name)}
+              title={deleting ? S.library.removing : S.library.removeHint}
+              onclick={() => !deleting && removeFromLibrary(job)}
+            >{#if deleting}<Spinner size={17} />{:else}<Trash2 size={17} aria-hidden="true" />{/if}</button>
           </div>
         </li>
       {/each}
@@ -297,7 +317,12 @@
   {/if}
 </div>
 
+{#if linked}<LinkDialog job={linked} onclose={() => (linked = null)} />{/if}
+
 <style>
+  .fade {
+    transition: opacity 120ms;
+  }
   .seg:hover {
     color: var(--ink);
   }

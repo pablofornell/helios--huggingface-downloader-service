@@ -36,6 +36,9 @@ export interface World {
   release(request: string): void;
   held(request: string): number;
   lose(request: string): void;
+  work(request: string): void;
+  finish(request: string): void;
+  fail(what: 'delete' | 'refresh' | 'link', on: boolean): void;
   changeForm(): void;
   refuseForm(): void;
   failAccess(on: boolean): void;

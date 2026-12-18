@@ -52,6 +52,10 @@ export function installMock(): void {
   let formFails = is('access-changed');
   let formVersion = 1;
   let accessFails = is('access-fail');
+  /** The error of the next delete with files, refresh of the free space or link. */
+  let failing = { delete: is('delete-fail'), refresh: is('refresh-fail'), link: is('link-fail') };
+  /** Bytes of deleted files that the file server does not show yet. */
+  let freed = 0;
 
   const listOf = (kind: RepoKind) => (kind === 'dataset' ? datasets : models);
   const keyOf = (kind: RepoKind, id: string) => (kind === 'dataset' ? `datasets/${id}` : id);
@@ -173,6 +177,10 @@ export function installMock(): void {
     ];
   }
   else if (is('library-only')) jobs = library();
+  else if (is('one-file')) {
+    const orion = 'quantfield/Orion-8B-Instruct-GGUF';
+    jobs = [makeJob(byId(orion), filesOf(orion).filter((file) => /Q4_K_M\.gguf/.test(file.path)), { progress: 1, state: 'done', finished_at: ago(10), created_at: ago(19) }), ...library()];
+  }
   else if (is('datasets', 'datasets-folder', 'datasets-move-fail')) {
     const ds = (id: string, patch: Partial<MockJob> & { progress?: number }) => makeJob(byId(id, 'dataset'), detail(byId(id, 'dataset'), 'main').files, patch);
     const ticks = ds(MANY_FILES, { state: 'running', progress: 0.4, speed_bps: 94_300_000, created_at: ago(4), started_at: ago(3) });
@@ -558,12 +566,42 @@ export function installMock(): void {
       if (method === 'GET') {
         return is('files-fail') ? fail(500, 'internal', 'database is locked') : json(job);
       }
+      if (method === 'DELETE' && params.get('files') === 'true') {
+        if (job.state !== 'done') return fail(409, 'invalid_state', 'Only a finished download has files to delete.');
+        if (failing.delete || storage.state !== 'ok') return fail(503, 'storage_unavailable', storage.message ?? 'Cannot delete the files: Permission denied (os error 13)');
+        const others = jobs.filter((other) => other !== job && other.destination === job.destination);
+        const kept = job.files.filter((file) => others.some((other) => other.files.some((item) => item.path === file.path)));
+        const gone = job.files.filter((file) => !kept.includes(file));
+        const bytes = gone.reduce((sum, file) => sum + file.size, 0);
+        freed += bytes;
+        jobs = jobs.filter((other) => other !== job);
+        broadcast('job_removed', { id: job.id });
+        return json({ removed_files: gone.length, kept_files: kept.length, freed_bytes: bytes });
+      }
       if (method === 'DELETE') {
         jobs = jobs.filter((other) => other !== job);
         broadcast('job_removed', { id: job.id });
         return gone();
       }
       const action = match[2] ?? '';
+      if (action === 'link') {
+        if (job.state !== 'done') return fail(409, 'invalid_state', 'The download is not finished.');
+        if (storage.state !== 'ok') return fail(503, 'storage_unavailable', storage.message ?? 'The download folder is not reachable.');
+        if (is('link-denied')) return fail(503, 'storage_unavailable', 'Cannot read config.json: Permission denied (os error 13)');
+        if (failing.link) return fail(404, 'not_found', 'model-00002-of-00004.safetensors is missing.');
+        const archive = job.files.length !== 1;
+        const base = archive ? `${job.model_id.replace('/', '--')}.tar` : job.files[0]!.path.split('/').at(-1)!;
+        const name = is('odd-name') ? `it's odd.tar` : base;
+        const token = Array.from({ length: 64 }, (_, i) => ((i * 7 + job.id.length * 5 + i * i) % 16).toString(16)).join('');
+        return json({
+          path: `/api/download/${token}/${encodeURIComponent(name)}`,
+          name,
+          // A tar has a header of 512 bytes for each file, and fills the last block.
+          size: archive ? job.files.reduce((sum, file) => sum + 512 + Math.ceil(file.size / 512) * 512, 1024) : job.total_bytes,
+          archive,
+          expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+        });
+      }
       if (!allowed[action]?.includes(job.state) || is('race')) {
         return fail(409, 'invalid_state', 'Not possible in this state.');
       }
@@ -648,6 +686,15 @@ export function installMock(): void {
       return json(access(kind, body.id));
     }
     if (path === '/storage' && method === 'GET') return json(storage);
+    if (path === '/storage/refresh' && method === 'POST') {
+      if (failing.refresh) return fail(500, 'internal', 'The check did not end in time.');
+      if (freed && storage.free_bytes != null) {
+        storage.free_bytes += freed;
+        freed = 0;
+        broadcast('storage', storage);
+      }
+      return json(storage);
+    }
     if (path === '/storage/test') return pathProblem(body.path) ?? json(testPath(body.path));
     if (path === '/storage/initialize') {
       const problem = pathProblem(body.path);
@@ -686,6 +733,8 @@ export function installMock(): void {
   /** Answers that are ready but still on their way. */
   const held = new Map<string, (() => void)[]>();
   const lost = new Set<string>();
+  /** Requests that the server works on until `finish`. */
+  const working = new Map<string, (() => void)[]>();
   const SLOW = new Set(['/models', '/model', '/author', '/jobs', '/storage', '/settings', '/access', '/access-profile']);
   window.fetch = async (input, init) => {
     const target = new URL(input instanceof Request ? input.url : String(input), location.href);
@@ -709,7 +758,15 @@ export function installMock(): void {
       ...(target.search ? { query: target.search } : {}),
       body: init?.body ? JSON.parse(String(init.body)) : null,
     });
-    const answer = route(init?.method ?? 'GET', path, target.searchParams, init?.body ? JSON.parse(String(init.body)) : {});
+    const run = () => route(init?.method ?? 'GET', path, target.searchParams, init?.body ? JSON.parse(String(init.body)) : {});
+    const busy = working.get(`${init?.method ?? 'GET'} ${path}`);
+    // The page can give up waiting. The server does the work all the same.
+    const answer = busy
+      ? await new Promise<Response>((resolve, reject) => {
+          busy.push(() => resolve(run()));
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+        })
+      : run();
     if (lost.delete(`${init?.method ?? 'GET'} ${path}`)) throw new TypeError('Failed to fetch');
     const waiting = held.get(`${init?.method ?? 'GET'} ${path}`);
     if (waiting) await new Promise<void>((resolve) => waiting.push(resolve));
@@ -750,6 +807,15 @@ export function installMock(): void {
         held.get(request)?.forEach((arrive) => arrive());
         held.delete(request);
       },
+      /** The server starts this request ('POST /storage/refresh') but does nothing until `finish`. */
+      work(request: string) {
+        working.set(request, []);
+      },
+      finish(request: string) {
+        const waiting = working.get(request);
+        working.delete(request);
+        waiting?.forEach((go) => go());
+      },
       /** The server does the next one of these requests, but its answer never arrives. */
       lose(request: string) {
         lost.add(request);
@@ -765,6 +831,10 @@ export function installMock(): void {
       /** Asking for the state of the access fails. */
       failAccess(on: boolean) {
         accessFails = on;
+      },
+      /** Deleting files, the refresh of the free space or the link fails. */
+      fail(what: 'delete' | 'refresh' | 'link', on: boolean) {
+        failing = { ...failing, [what]: on };
       },
       /** The authors decided. */
       decide(id: string, status: Access['status']) {

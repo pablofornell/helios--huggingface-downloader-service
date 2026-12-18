@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
-use crate::api::{ApiError, ApiJson, ApiPath, AppState, ErrorCode, VERSION};
+use crate::api::{ApiError, ApiJson, ApiPath, ApiQuery, AppState, ErrorCode, VERSION};
 use crate::db::RepoKind;
 use crate::hub::TokenSource;
 use crate::queue::{CreateJob, Job, MAX_PARALLEL_FILES, MoveReport, Queue, StorageStatus};
@@ -98,12 +98,27 @@ pub async fn cancel_job(
     Ok(Json(job))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteQuery {
+    /// Deletes the downloaded files too.
+    #[serde(default)]
+    files: bool,
+}
+
 pub async fn delete_job(
     State(state): State<AppState>,
     ApiPath(id): ApiPath,
-) -> Result<StatusCode, ApiError> {
+    ApiQuery(query): ApiQuery<DeleteQuery>,
+) -> Result<Response, ApiError> {
+    if query.files {
+        // NFS keeps an open file, and so its folder: downloads of these files end first.
+        state.links.close(&id).await;
+        let report = state.queue.delete_with_files(id).await?;
+        return Ok(Json(report).into_response());
+    }
     state.queue.run(move |q| q.delete(&id)).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 // ---- settings ----
@@ -284,6 +299,13 @@ async fn check_folders(
 
 pub async fn get_storage(State(state): State<AppState>) -> Result<Json<StorageStatus>, ApiError> {
     Ok(Json(state.queue.run(|q| Ok(q.storage())).await?))
+}
+
+/// Measures the space now, without the wait for the next regular check.
+pub async fn refresh_storage(
+    State(state): State<AppState>,
+) -> Result<Json<StorageStatus>, ApiError> {
+    Ok(Json(state.queue.refresh_storage().await?))
 }
 
 #[derive(Deserialize)]

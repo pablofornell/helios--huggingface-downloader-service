@@ -39,17 +39,6 @@ test('lists, filters and copies the path', async ({ page, context }) => {
   await expect(page.getByRole('heading', { name: 'No downloads match' })).toBeVisible();
 });
 
-test('remove says that the files stay', async ({ page }) => {
-  await open(page, '#/library');
-  await page.getByRole('button', { name: 'Remove fjord/rerank-fjord-m from history' }).click();
-  const dialog = page.getByRole('alertdialog');
-  await expect(dialog).toContainText('The files stay on the server');
-  await expect(dialog).toContainText('/mnt/models/fjord/rerank-fjord-m');
-  await dialog.getByRole('button', { name: 'Remove from history' }).click();
-  await expect(rows(page)).toHaveCount(4);
-  await expect(page.getByText('The files are still on the server.')).toHaveCount(1);
-});
-
 test('empty, loading and lost', async ({ page }) => {
   await open(page, '#/library', 'empty');
   await expect(page.getByRole('heading', { name: 'Your library is empty' })).toBeVisible();

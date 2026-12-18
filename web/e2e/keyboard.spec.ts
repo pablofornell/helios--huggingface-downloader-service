@@ -66,7 +66,7 @@ test('palette: search, commands, job actions and theme', async ({ page }) => {
 
 test('dialogs keep the focus inside', async ({ page }) => {
   await open(page, '#/library');
-  await page.getByRole('button', { name: /^Remove fjord/ }).click();
+  await page.getByRole('button', { name: /^Delete fjord/ }).click();
   for (let i = 0; i < 6; i += 1) {
     await page.keyboard.press(i % 3 === 2 ? 'Shift+Tab' : 'Tab');
     expect(await page.evaluate(() => Boolean(document.activeElement?.closest('dialog')))).toBe(true);

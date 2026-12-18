@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { addSmall, expect, expectInLibrary, expectSaved, hero, overflow, progress, signIn, test } from './fixtures';
 
 const MODEL = 'acme/slow';
@@ -205,17 +206,21 @@ test('remove a failed job, then download again', async ({ page, hgds }) => {
   await expectSaved(server, model);
 });
 
-test('remove from history keeps the files', async ({ page, hgds }) => {
+test('delete from the library deletes the files', async ({ page, hgds }) => {
   const { server, hub } = hgds;
   const call = await hgds.ready();
   const model = addSmall(hub, MODEL);
   await call('POST', '/jobs', { model_id: MODEL });
   await signIn(page, server, '#/library');
-  await page.getByRole('button', { name: `Remove ${MODEL} from history` }).click();
-  await expect(page.getByRole('alertdialog')).toContainText(`${server.models}/${MODEL}`);
-  await page.getByRole('button', { name: 'Remove from history' }).last().click();
-  await expect(page.getByRole('heading', { name: 'Your library is empty' })).toBeVisible();
+  const trash = page.getByRole('button', { name: `Delete ${MODEL} and its files` });
+  await expect(trash).toBeVisible();
   await expectSaved(server, model);
+  await trash.click();
+  await expect(page.getByRole('alertdialog')).toContainText(`${server.models}/${MODEL}`);
+  await page.getByRole('button', { name: 'Delete files' }).click();
+  await expect(page.getByTestId('announcer')).toContainText(`${MODEL} is deleted`);
+  await expect(page.getByRole('heading', { name: 'Your library is empty' })).toBeVisible();
+  for (const file of model.files) expect(await server.exists(`${MODEL}/${file.path}`), file.path).toBe(false);
   await page.reload();
   await expect(page.getByRole('heading', { name: 'Your library is empty' })).toBeVisible();
 });
@@ -239,4 +244,37 @@ test('very small models never stay in a wrong state', async ({ page, hgds }) => 
   }
   await page.goto(`${server.url}/#/downloads`);
   await expect(page.getByRole('heading', { name: 'Nothing is downloading' })).toBeVisible();
+});
+
+test('download from the library to this computer, without a login', async ({ page, hgds, playwright }) => {
+  const { server, hub } = hgds;
+  const call = await hgds.ready();
+  const model = addSmall(hub, MODEL);
+  await call('POST', '/jobs', { model_id: MODEL });
+  await signIn(page, server, '#/library');
+  await page.getByRole('button', { name: `Download ${MODEL} to this computer` }).click();
+  const dialog = page.getByRole('dialog');
+  const button = dialog.getByRole('link', { name: 'Download' });
+  await expect(button).toBeVisible();
+  const [download] = await Promise.all([page.waitForEvent('download'), button.click()]);
+  expect(download.suggestedFilename()).toBe(`${MODEL.replace('/', '--')}.tar`);
+  // One character for each byte.
+  const text = (data: unknown) => new TextDecoder('latin1').decode(data as Uint8Array);
+  const saved = text(await readFile(await download.path()));
+  for (const file of model.files) expect(saved.includes(text(file.data)), file.path).toBe(true);
+
+  const other = await playwright.request.newContext();
+  const part = await other.get((await button.getAttribute('href'))!, { headers: { Range: 'bytes=1000-1999' } });
+  expect(part.status()).toBe(206);
+  expect(text(await part.body()) === saved.slice(1000, 2000)).toBe(true);
+  await other.dispose();
+});
+
+test('measure the free space now', async ({ page, hgds }) => {
+  await hgds.ready();
+  await signIn(page, hgds.server, '#/library');
+  const answer = page.waitForResponse((response) => response.url().endsWith('/api/storage/refresh'));
+  await page.getByRole('banner').getByRole('button', { name: /free space/i }).click();
+  expect((await answer).status()).toBe(200);
+  await expect(page.getByTestId('announcer')).toContainText('Free space: ');
 });

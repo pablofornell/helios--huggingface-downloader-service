@@ -59,7 +59,7 @@ test('a pasted link opens the dataset, and the download is complete in its own f
   await expectInLibrary(page, ID);
   const row = page.getByTestId('library').getByRole('listitem');
   await expect(row.getByTestId('kind-tag')).toBeVisible();
-  await row.getByRole('link', { name: ID }).click();
+  await row.getByRole('link', { name: ID, exact: true }).click();
   await expect(page).toHaveURL(/#\/dataset\/acme\/prices$/);
 });
 

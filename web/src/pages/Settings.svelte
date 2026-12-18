@@ -10,6 +10,7 @@
   import DatasetFolder from '../lib/components/DatasetFolder.svelte';
   import ErrorState from '../lib/components/ErrorState.svelte';
   import FolderSetup, { apartFrom } from '../lib/components/FolderSetup.svelte';
+  import MeasureButton from '../lib/components/MeasureButton.svelte';
   import Logo from '../lib/components/Logo.svelte';
   import TokenSettings from '../lib/components/TokenSettings.svelte';
   import { bytes } from '../lib/format';
@@ -92,7 +93,10 @@
               <span class={settings.download_path ? 'font-mono text-xs [overflow-wrap:anywhere]' : ''}>{settings.download_path ?? T.notSet}</span>
             </p>
             {#if live.storage}
-              <p class="nums text-ink-2">{S.storage.states[live.storage.state]}{#if live.storage.free_bytes != null}, {T.freeOf(bytes(live.storage.free_bytes), bytes(live.storage.total_bytes))}{/if}</p>
+              <div class="flex items-center gap-1">
+                <p class="nums text-ink-2">{S.storage.states[live.storage.state]}{#if live.storage.free_bytes != null}, {T.freeOf(bytes(live.storage.free_bytes), bytes(live.storage.total_bytes))}{/if}</p>
+                {#if live.storage.state !== 'not_configured'}<MeasureButton class="btn btn-ghost btn-icon btn-sm -my-1.5" size={15} />{/if}
+              </div>
             {/if}
           </div>
         </div>
